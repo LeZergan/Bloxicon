@@ -9,3 +9,10 @@ condition = "AND"
 paths = ['''(^|/)PSVita/compat/zstd/zstddeclib\.c$''']
 regexTarget = "line"
 regexes = ['''^\s*__m512i const data_key_(?:lo|hi) = _mm512_srli_epi64 \(data_key, 32\);\s*$''']
+
+[[allowlists]]
+description = "Stock 2016 purchase prompt API route names removed by the engine patch are paths, not credentials"
+condition = "AND"
+paths = ['''(^|/)patches/engine\.patch$''']
+regexTarget = "match"
+regexes = ['''^[+-]{0,2}\s*apiPath = "marketplace/(?:submitpurchase|purchase)"\s*$''']
