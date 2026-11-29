@@ -40,7 +40,11 @@ public:
         // Replaying an unbounded stall would make the next frame even later.
         // Retain short-stall debt for later calls without enlarging a step.
         const double before=accumulated;
-        accumulated = std::min(0.5, accumulated + std::min(elapsed, 0.25));
+        // Carry at most 0.1 s (three 30 Hz frames) of debt. A larger backlog
+        // made every following frame run double physics under the write lock
+        // after one hitch, turning a single stall into a train of 60-150 ms
+        // physics jobs on hardware; older stall time is dropped instead.
+        accumulated = std::min(0.1, accumulated + std::min(elapsed, 0.25));
         const double discarded=std::max(0.0,before+elapsed-accumulated);
         const unsigned steps = static_cast<unsigned>(std::min(4.0,
             std::floor((accumulated + interval * 1e-6) / interval)));

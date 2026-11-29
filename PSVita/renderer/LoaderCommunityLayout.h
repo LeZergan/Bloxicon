@@ -52,10 +52,23 @@ template<class Measure>std::vector<ChatBubble> conversationBubbles(const VitaCom
     for(auto& bubble:result){bubble.box.y=y;y+=bubble.box.h+8;}
     return result;
 }
+// 1.3.1: chats scroll. Every message is laid out in full, top to bottom, in
+// content coordinates; the screen shows the window chatViewTop..chatViewBottom.
+constexpr float chatViewTop=112,chatViewBottom=380;
+struct ChatLayout {std::vector<ChatBubble> bubbles;float height=0;};
+template<class Measure>ChatLayout conversationLayout(const VitaCommunity::Page& page,Measure measure){
+    ChatLayout layout;float y=0;
+    for(size_t i=0;i<page.rows.size();++i){const auto& row=page.rows[i];
+        auto lines=Geometry::paragraphLines(row.body,chatTextWidth,64,measure);
+        const float height=42+22*float(std::max(size_t(1),lines.size()));
+        layout.bubbles.push_back({i,{row.mine?296.f:216.f,y,640,height},std::move(lines)});y+=height+8;}
+    layout.height=y>0?y-8:0;return layout;
+}
+inline float chatMaxScroll(const ChatLayout& layout){return std::max(0.f,layout.height-(chatViewBottom-chatViewTop));}
 template<class Client>std::vector<Button> buttons(const Client& client,bool allowDiscovery=true,size_t lineCount=textRows+1){
     using namespace VitaCommunity;
     std::vector<Button> result;
-    if(client.tab==Conversation){result={{Write,"Write message",chatCompose()}};if(lineCount>textRows){result.push_back({PreviousText,"Previous",chatPager(false)});result.push_back({NextText,"Next",chatPager(true)});}return result;}
+    if(client.tab==Conversation)return {{Write,"Write message",chatCompose()}};
     if(client.selected>=client.page.rows.size()){if(client.tab<=Blocked)result.push_back({Search,client.tab==Find?"Search players":"Find players",emptyAction()});return result;}
     if(client.tab==News)return {{ReadArticle,"Read article",primary()}};
     if(client.tab==Picks||client.tab==Tested)return {};

@@ -18,6 +18,9 @@
 #include <array>
 #include <cstring>
 #include <cstdio>
+#include <mutex>
+#include <chrono>
+#include <cstdint>
 
 namespace RBX { namespace Network { namespace OnlineTls {
 inline constexpr char gameProtocol[]="bloxicon-game/1";
@@ -36,10 +39,49 @@ inline bool pending(int result) {
 #endif
     return false;
 }
+// 1.3.2: resumable sessions. A full handshake costs the Vita about 4 s
+// (players' logs): the server's Let's Encrypt chain carries three P-384
+// ECDSA signatures and an RSA-4096 cross-sign, all checked in software, and
+// a join opens five or six channels. The gateway issues TLS 1.3 tickets
+// (2 h lifetime), so later channels resume the verified session instead.
+// A rejected or expired ticket simply falls back to a full, verified
+// handshake inside mbedTLS.
+inline uint64_t monotonicUs(){return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+struct SessionCache {
+    std::mutex lock;
+    mbedtls_ssl_session session;
+    bool valid=false;
+    uint64_t savedUs=0;
+    std::string host; // offered only to the server it came from (TLS 1.2 sessions carry no name check)
+    static constexpr uint64_t lifetimeUs=60ull*60ull*1000000ull; // under the 2 h hint
+    SessionCache(){mbedtls_ssl_session_init(&session);}
+    ~SessionCache(){mbedtls_ssl_session_free(&session);}
+    void save(mbedtls_ssl_context& ssl,const std::string& server) {
+        mbedtls_ssl_session fresh;mbedtls_ssl_session_init(&fresh);
+        if(mbedtls_ssl_get_session(&ssl,&fresh)==0) {
+            std::lock_guard<std::mutex> guard(lock);
+            mbedtls_ssl_session_free(&session);session=fresh;
+            valid=true;savedUs=monotonicUs();host=server;
+            return;
+        }
+        mbedtls_ssl_session_free(&fresh);
+    }
+    bool apply(mbedtls_ssl_context& ssl,const std::string& server) {
+        std::lock_guard<std::mutex> guard(lock);
+        if(!valid||server!=host)return false;
+        if(monotonicUs()-savedUs>lifetimeUs){mbedtls_ssl_session_free(&session);mbedtls_ssl_session_init(&session);valid=false;return false;}
+        return mbedtls_ssl_set_session(&ssl,&session)==0;
+    }
+    void forget() {
+        std::lock_guard<std::mutex> guard(lock);
+        mbedtls_ssl_session_free(&session);mbedtls_ssl_session_init(&session);valid=false;
+    }
+};
 struct Config {
     mbedtls_ssl_config config;
     mbedtls_ssl_config standardPort;
     mbedtls_x509_crt certificates;
+    SessionCache sessions[2]; // [0] dedicated port, [1] standard port (ALPN)
     Config() {
         mbedtls_ssl_config_init(&config);mbedtls_ssl_config_init(&standardPort);mbedtls_x509_crt_init(&certificates);
     }
@@ -53,6 +95,13 @@ struct Config {
         mbedtls_ssl_conf_rng(&target,[](void*,unsigned char* out,size_t count)->int {
             return count<=16384 && RAND_bytes(out,int(count))==1 ? 0 : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
         },nullptr);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS)
+        mbedtls_ssl_conf_session_tickets(&target,MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+        // Off by default in mbedTLS 3.6: without it TLS 1.3 tickets are dropped.
+        mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&target,MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
+#endif
     }
     void initialize(const char* ca) {
         if(mbedtls_x509_crt_parse_file(&certificates,ca)!=0)
@@ -105,6 +154,10 @@ class Stream final:public AdmissionStream {
     std::shared_ptr<Config> config;
     mbedtls_ssl_context ssl;
     int socket;
+    SessionCache* cache=nullptr;
+    std::string server;
+    bool resumeOffered=false;
+    uint64_t startedUs=monotonicUs();
     unsigned pendingWrite=0;
     std::array<unsigned char,16384> pendingBytes;
     bool requireProtocol;
@@ -121,6 +174,8 @@ class Stream final:public AdmissionStream {
     }
     void failure(const char* phase,int error){
         failed=true;
+        // A refused resumption must not poison later channels.
+        if(resumeOffered&&cache)cache->forget();
         std::fprintf(stderr,"Vita TLS %s failed code=%d verify=%lu\n",phase,error,
             static_cast<unsigned long>(mbedtls_ssl_get_verify_result(&ssl)));
     }
@@ -130,6 +185,9 @@ public:
         mbedtls_ssl_init(&ssl);
         const auto& settings=standardPort?config->standardPort:config->config;
         if(mbedtls_ssl_setup(&ssl,&settings)!=0 || mbedtls_ssl_set_hostname(&ssl,host.c_str())!=0){failed=true;return;}
+        // After the hostname: mbedTLS 3.6 checks a ticket's server name.
+        cache=&config->sessions[standardPort?1:0];
+        server=host;resumeOffered=cache->apply(ssl,server);
         mbedtls_ssl_set_bio(&ssl,this,
             [](void* context,const unsigned char* bytes,size_t count)->int {
                 auto* self=static_cast<Stream*>(context);
@@ -151,6 +209,12 @@ private:
             const auto* protocol=mbedtls_ssl_get_alpn_protocol(&ssl);
             if(!protocol||std::strcmp(protocol,gameProtocol)!=0){failure("game protocol",0);return false;}
         }
+        // TLS 1.2 carries its ticket in the handshake; TLS 1.3 tickets arrive
+        // afterwards and are saved from read().
+        if(mbedtls_ssl_get_version_number(&ssl)==MBEDTLS_SSL_VERSION_TLS1_2)cache->save(ssl,server);
+        static unsigned logged=0;
+        if(logged<16){++logged;std::fprintf(stderr,"Vita TLS ready ms=%llu offered=%d standard=%d\n",
+            static_cast<unsigned long long>((monotonicUs()-startedUs)/1000),int(resumeOffered),int(requireProtocol));}
         return true;
     }
     int write(const void* data,unsigned size) override {
@@ -162,6 +226,12 @@ private:
         if(result>0 || !pending(result))pendingWrite=0;
         return result;
     }
-    int read(void* data,unsigned size) override {return mbedtls_ssl_read(&ssl,static_cast<unsigned char*>(data),size);}
+    int read(void* data,unsigned size) override {
+        const int result=mbedtls_ssl_read(&ssl,static_cast<unsigned char*>(data),size);
+#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+        if(result==MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET&&cache)cache->save(ssl,server);
+#endif
+        return result;
+    }
 };
 } } }

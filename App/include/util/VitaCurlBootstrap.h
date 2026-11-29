@@ -26,7 +26,9 @@ inline CURLcode performVitaHttps(CURL* curl,const std::string& url,long connectT
     if(!target)return CURLE_OUT_OF_MEMORY;
     auto result=curl_easy_setopt(curl,CURLOPT_CONNECT_TO,target);
     if(result==CURLE_OK){
-        const long firstBudget=connectTimeoutMs>0?std::min(connectTimeoutMs,3500L):3500L;
+        // This budget also covers the TLS handshake, which players' logs show
+        // taking about 4 s on a Vita. A shorter limit fails healthy connections.
+        const long firstBudget=connectTimeoutMs>0?std::min(connectTimeoutMs,8000L):8000L;
         result=curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,firstBudget);
         if(result==CURLE_OK)result=curl_easy_perform(curl);
     }

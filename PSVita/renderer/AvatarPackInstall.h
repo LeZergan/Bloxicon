@@ -213,7 +213,8 @@ inline void installAvatarPackGroup(const std::string& origin,AvatarPackAuthoriza
         const auto& digest=part.digest;
         const std::string path=root+digest+".pac", temporary=root+"part.incoming";
         auto correct=[&](const std::string& file){
-            const auto actual=VitaOriginalIntegrity::read(file);
+            // Own remembered-hash file: pack parts no longer evict installed games.
+            const auto actual=VitaOriginalIntegrity::read(file,VitaOriginalIntegrity::packHashCachePath());
             return actual.ok&&actual.bytes==size&&actual.sha256==digest;
         };
         const std::string legacy=std::string(avatarPackDirectory())+digest+".pac";

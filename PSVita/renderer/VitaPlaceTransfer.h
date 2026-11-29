@@ -13,7 +13,20 @@
 namespace VitaAdhoc { namespace Transfer {
 static const uint16_t port = 31877;
 static const size_t headerSize = 32, chunkSize = 1024;
-static const uint64_t maxFileSize = 48ull * 1024 * 1024;
+// Protocol ceiling; the receiving side also checks VitaPlaceLimits at runtime.
+static const uint64_t maxFileSize = 80ull * 1024 * 1024;
+// Burst requests (verified account relay only): the final request field carries
+// "RBXB" << 32 | N and a burst-capable server answers with N consecutive
+// ordinary chunk replies. It implies the approved-asset capability.
+static const unsigned burstChunks = 32;
+inline uint64_t burstCapability(unsigned count) { return (0x52425842ULL << 32) | (count & 0xff); }
+inline uint64_t approvedCapability() { return 0x5242585441534841ULL; }
+// 1.2.1 deflate place stream (place file only, account relay): a burst request
+// with 0x5A in the middle capability bits. A capable host answers "RBXZ"
+// chunks of the zlib-compressed original (total = compressed size); an older
+// host answers one ordinary raw chunk and the client continues uncompressed.
+static const uint32_t deflateMagic = 0x5242585A;
+inline uint64_t deflateCapability(unsigned count) { return (0x52425842ULL << 32) | (0x5AULL << 8) | (count & 0xff); }
 template<class Buffer> inline void put(Buffer& bytes, size_t at, uint64_t value, unsigned count) {
     for (unsigned i=0; i<count; ++i) bytes[at+i] = static_cast<unsigned char>(value >> ((count-1-i)*8));
 }
@@ -34,6 +47,9 @@ inline std::vector<unsigned char> packet(uint64_t hash, uint32_t file, uint64_t 
 }
 inline bool valid(const void* data, size_t size) {
     return data && size>=headerSize && size<=headerSize+chunkSize && get(static_cast<const unsigned char*>(data),0,4)==0x52425854;
+}
+inline bool validDeflate(const void* data, size_t size) {
+    return data && size>=headerSize && size<=headerSize+chunkSize && get(static_cast<const unsigned char*>(data),0,4)==deflateMagic;
 }
 inline bool safeAssetName(const std::string& name) {
     if(name.empty() || name.size()>128 || name=="." || name=="..") return false;

@@ -97,7 +97,14 @@ public:
                       const std::vector<std::string>& assets = {});
     bool receiveFile(const DiscoveredHost& host, uint32_t file, const std::string& destination,
                      const std::function<bool(uint64_t,uint64_t)>& progress, std::string& error,
-                     uint64_t maximumBytes = 48ull*1024*1024);
+                     uint64_t maximumBytes = 80ull*1024*1024);
+    // Many small files of known size inside an open batch, pipelined through
+    // one request window instead of at least one round trip per file. Same
+    // wire protocol as receiveFile. Creates each destination (O_EXCL) and
+    // removes every created file on failure.
+    struct BatchFile { uint32_t file = 0; std::string destination; uint64_t bytes = 0; };
+    bool receiveFiles(const DiscoveredHost& host, const std::vector<BatchFile>& files,
+                      const std::function<bool(uint64_t,uint64_t)>& progress, std::string& error);
     // One bounded transfer socket/admission for a verified host and fingerprint.
     bool beginFileBatch(const DiscoveredHost& host, std::string& error,
                         const std::function<bool()>& continuation = {});

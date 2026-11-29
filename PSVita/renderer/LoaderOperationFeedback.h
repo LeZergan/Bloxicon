@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstddef>
 #include <string>
+#include "LoaderErrorCodes.h"
 
 namespace VitaBrowser { namespace OperationUI {
 
@@ -42,7 +43,27 @@ struct Message {
     bool retryable=false;
     bool resumable=false;
     bool previousInstallPreserved=true;
+    std::string code; // "BX-5cc-hhhh" for failures; empty on success
 };
+
+// Install/operation categories (5xx). Never renumber; see LoaderErrorCodes.h.
+inline unsigned category(Kind kind)
+{
+    switch (kind) {
+    case InvalidInput: return 501;
+    case TooLarge: return 502;
+    case StoragePaused: return 503;
+    case ConnectionInterrupted: return 504;
+    case ServiceUnavailable: return 505;
+    case ContentUnavailable: return 506;
+    case InvalidContent: return 507;
+    case FinalizeFailed: return 508;
+    case InstalledWarning: return 509;
+    case GenericFailure: return 500;
+    case Installed: return 0;
+    }
+    return 500;
+}
 
 inline std::string lowerBounded(const std::string& raw)
 {

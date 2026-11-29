@@ -10,6 +10,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 
 extern "C" SceUID __real_sceKernelCreateSema(const char*, SceUInt, int, int, SceKernelSemaOptParam*);
 extern "C" int __real_sceKernelDeleteSema(SceUID);
@@ -18,6 +19,21 @@ namespace {
 volatile unsigned created = 0, deleted = 0, failed = 0, deleteFailed = 0;
 volatile int lastError = 0;
 volatile unsigned pteFailures = 0;
+
+// 1.3: the log used to grow across every launch (no rotation) and each player
+// log upload carried all of it (227k lines in two days of bundles). Keep the
+// previous launch as sema-resource.previous.log and start a fresh file.
+const char* const kSemaLog = "ux0:/data/Bloxicon/system/logs/sema-resource.log";
+volatile int rotated = 0;
+SceUID openLog()
+{
+    if (__sync_bool_compare_and_swap(&rotated, 0, 1)) {
+        const char* const previous = "ux0:/data/Bloxicon/system/logs/sema-resource.previous.log";
+        sceIoRemove(previous);
+        sceIoRename(kSemaLog, previous);
+    }
+    return sceIoOpen(kSemaLog, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+}
 
 void record(const char* operation, int result, const void* caller, int handle = 0)
 {
@@ -33,8 +49,7 @@ void record(const char* operation, int result, const void* caller, int handle = 
         static_cast<unsigned>(memoryResult), static_cast<unsigned>(handle));
     // Native I/O cannot initialize another PTE semaphore. Open failures stay
     // failures; the counters and lastError remain available in the exact ELF.
-    const SceUID file = sceIoOpen("ux0:/data/Bloxicon/system/logs/sema-resource.log",
-        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    const SceUID file = openLog();
     if (file >= 0) {
         if (length > 0) sceIoWrite(file, line, length < static_cast<int>(sizeof(line)) ? length : sizeof(line) - 1);
         sceIoClose(file);
@@ -50,8 +65,7 @@ extern "C" void vita_pte_failure(const char* operation, int handle, int result,
     const int length = sceClibSnprintf(line, sizeof(line),
         "pte %s handle=0x%08x result=%d unused=%u free_head=%u caller=%p\n",
         operation, static_cast<unsigned>(handle), result, unused, freeHead, caller);
-    const SceUID file = sceIoOpen("ux0:/data/Bloxicon/system/logs/sema-resource.log",
-        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    const SceUID file = openLog();
     if (file >= 0) {
         if (length > 0) sceIoWrite(file, line, length < static_cast<int>(sizeof(line)) ? length : sizeof(line)-1);
         sceIoClose(file);
@@ -63,8 +77,7 @@ extern "C" void vita_pte_pool_page(unsigned pages, unsigned live, unsigned peak)
     char line[160];
     const int length = sceClibSnprintf(line, sizeof(line),
         "pte page pages=%u live=%u peak=%u\n", pages, live, peak);
-    const SceUID file = sceIoOpen("ux0:/data/Bloxicon/system/logs/sema-resource.log",
-        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    const SceUID file = openLog();
     if (file >= 0) {
         if (length > 0) sceIoWrite(file, line, length);
         sceIoClose(file);
@@ -81,7 +94,7 @@ extern "C" SceUID __wrap_sceKernelCreateSema(const char* name, SceUInt attribute
             record("create_failed", result, __builtin_return_address(0));
     } else {
         const unsigned count = __sync_add_and_fetch(&created, 1);
-        if ((count == 32 || count % 64 == 0) && count <= 4096)
+        if (count == 32 || count == 256 || (count % 1024 == 0 && count <= 4096))
             record("created", result, __builtin_return_address(0));
     }
     return result;

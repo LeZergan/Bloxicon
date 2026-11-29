@@ -21,7 +21,7 @@ inline ServerSetupStatus serverSetupStatus(PcHostState state,bool uploading,unsi
     case PcStarting:return {"Starting game","Loading the world and starting its scripts",3,false,0};
     case PcReady:return {"Connecting","Waiting for the active server advertisement",4,false,0};
     case PcBusy:return {"Host full","Choose another host or try again later",1,false,0};
-    case PcFailed:return {"Could not start","Check the server management panel",1,false,0};
+    case PcFailed:return {"Could not start","The server could not start this game",1,false,0};
     default:return {"Preparing game","The host is checking and preparing the requested place",1,false,0};
     }
 }

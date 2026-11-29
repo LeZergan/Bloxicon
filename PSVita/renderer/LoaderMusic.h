@@ -16,6 +16,7 @@
 // competing main audio port. The menu system is released before scene startup.
 extern FMOD::System* vitaGameplayAudioSystem();
 extern void vitaSetGameVolume(float volume);
+extern void vitaSetAudioBoost(float boost);
 extern void vitaSetMusicChannel(FMOD::Channel* channel);
 extern unsigned vitaAudioGeneration();
 namespace VitaBrowser {
@@ -88,6 +89,7 @@ public:
         inMenu=isMenu;enabled=next;volume=settings.musicVolume;loop=settings.musicLoop;
         if(volumeChanged||loopChanged)nextUpdate={};
         vitaSetGameVolume(settings.gameVolume/100.f);
+        vitaSetAudioBoost(settings.audioBoost/100.f);
         if(voice && owner && generation==vitaAudioGeneration() && (owner==menu || owner==vitaGameplayAudioSystem())) {
             if(volumeChanged)voice->setVolume(volume/100.f);
             if(loopChanged)voice->setMode(loop?FMOD_LOOP_NORMAL:FMOD_LOOP_OFF);

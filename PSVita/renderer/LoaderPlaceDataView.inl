@@ -39,7 +39,7 @@ void showPlaceDataManager(Sampler& sampler,const RuntimeSettings& settings,const
         sampler.read(pad,touches,rear);pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,Design::acceptCircle);applyLoaderStick(pad,menuStick);
         unsigned pressed=pad.buttons&~previous;previous=pad.buttons;
         const uint64_t now=sceKernelGetSystemTimeWide();const unsigned nav=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN|SCE_CTRL_LEFT|SCE_CTRL_RIGHT);
-        if(nav&&(nav!=previousNav||now>=nextRepeat)){pressed|=nav;nextRepeat=now+(nav!=previousNav?330000:105000);}previousNav=nav;
+        if(nav&&(nav!=previousNav||now>=nextRepeat)){pressed|=nav;nextRepeat=now+(nav!=previousNav?260000:70000);}previousNav=nav;
         for(const auto& touch:touches) {
             if(touch.reportNum&&!wasTouch) {
                 const float x=(touch.report[0].x-panel.minAaX)*960.f/std::max(1,int(panel.maxAaX-panel.minAaX));
@@ -154,6 +154,6 @@ void showPlaceDataManager(Sampler& sampler,const RuntimeSettings& settings,const
             {RBX::SDLK_GAMEPAD_BUTTONSTART,confirmValueDelete?"Confirm delete":"Delete value"},{RBX::SDLK_GAMEPAD_BUTTONL2,"Pages",RBX::SDLK_GAMEPAD_BUTTONR2},{RBX::SDLK_GAMEPAD_BUTTONB,confirmValueDelete?"Cancel":"Back"}},14);
         else hints.draw(Design::margin,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,"Done"},
             {RBX::SDLK_GAMEPAD_BUTTONL2,"Pages",RBX::SDLK_GAMEPAD_BUTTONR2},{RBX::SDLK_GAMEPAD_BUTTONB,"Back"}},14);
-        vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }

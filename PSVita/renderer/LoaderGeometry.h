@@ -83,6 +83,23 @@ template<class Measure>std::vector<std::string> paragraphLines(const std::string
     }
     return lines;
 }
+// Two-line titles break where both lines are closest in width, so a short
+// last word never sits alone ("Murder Mystery" / "2" -> "Murder" / "Mystery 2").
+template<class Measure>std::vector<std::string> balancedLines(const std::string& input,float width,size_t limit,Measure measure){
+    auto lines=paragraphLines(input,width,limit,measure);
+    if(lines.size()!=2||lines[1].find("...")!=std::string::npos)return lines;
+    const std::string all=lines[0]+" "+lines[1];
+    if(input.find(all)==std::string::npos)return lines; // a word was split; keep it
+    float best=std::max(measure(lines[0]),measure(lines[1]));
+    for(size_t at=1;at<all.size();++at){
+        if(all[at]!=' ')continue;
+        const std::string a=all.substr(0,at),b=all.substr(at+1);
+        if(a.empty()||b.empty())continue;
+        const float wa=measure(a),wb=measure(b);
+        if(wa<=width&&wb<=width&&std::max(wa,wb)<best){best=std::max(wa,wb);lines[0]=a;lines[1]=b;}
+    }
+    return lines;
+}
 template<class Measure>std::array<std::string,2> titleLines(std::string text,float width,Measure measure) {
     std::replace(text.begin(),text.end(),'_',' ');
     const auto begin=text.find_first_not_of(' ');

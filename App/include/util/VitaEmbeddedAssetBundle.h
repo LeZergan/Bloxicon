@@ -54,4 +54,29 @@ template<class Hash> Result install(const std::string& root,const std::string& n
     // its contents. Avoid reading every newly installed payload a second time.
     return Installed;
 }
+// Vita variant. Metadata lookups in a large flat asset folder dominate on
+// memory cards (each stat/open/rename scans the directory), so this keeps
+// the same payload hash check but performs one stat, one create and one
+// rename per new asset and does not read the written file back.
+template<class Hash> Result installLean(const std::string& root,const std::string& name,
+                                        const std::string& bytes) {
+    std::string id,digest;
+    if(!parseName(name,id,digest) || bytes.empty() || bytes.size()>16u*1024u*1024u)return Invalid;
+    Hash hash;if(!hash.update(bytes.data(),bytes.size()) || hash.finish()!=digest)return Invalid;
+    const std::string path=root+"/"+id;
+    VitaFileSystem::Status info;
+    if(VitaFileSystem::status(path,&info)==0)
+        return fileDigest<Hash>(path)==digest?AlreadyPresent:Conflict;
+    const std::string temporary=path+".embedded-staged";
+    FILE* output=VitaFileSystem::open(temporary,"wb");if(!output)return IoFailure;
+    const bool written=std::fwrite(bytes.data(),1,bytes.size(),output)==bytes.size();
+    const bool closed=std::fclose(output)==0;
+    if(!written || !closed){VitaFileSystem::remove(temporary);return IoFailure;}
+    if(VitaFileSystem::rename(temporary,path)!=0){
+        VitaFileSystem::remove(temporary);
+        if(VitaFileSystem::status(path,&info)==0)return fileDigest<Hash>(path)==digest?AlreadyPresent:Conflict;
+        return IoFailure;
+    }
+    return Installed;
+}
 } }

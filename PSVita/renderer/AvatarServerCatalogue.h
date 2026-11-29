@@ -137,7 +137,7 @@ class ServerCatalogue
     static Result loadOnline(const CatalogueSession& session,const std::string& generation,const std::atomic<bool>& cancel)
     {
         const auto path="/api/v1/wardrobe/native/availability?known="+generation;
-        auto response=VitaAccount::transferResponse(session.origin,path.c_str(),{},session.token,cancel,{},false,2*1024*1024,8000L);
+        auto response=VitaAccount::transferResponse(session.origin,path.c_str(),{},session.token,cancel,{},false,2*1024*1024,20000L);
         if(response.status==204 && !generation.empty())return {{},{},false,true};
         if(response.status==401)return {{},{},false,false,true};
         VitaAccount::require(response.status==200,"The server wardrobe is unavailable.");

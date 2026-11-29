@@ -7,6 +7,7 @@
 #pragma once
 #include "VitaFileSystem.h"
 #include "VitaDurableFile.h"
+#include "VitaLocalDataStoreLimits.h"
 #if defined(RBX_HEADLESS_SERVER) && defined(RBX_PLATFORM_LINUX)
 #include <sys/file.h>
 #endif
@@ -50,7 +51,7 @@ namespace RBX {
 class VitaLocalDataStore
 {
     typedef std::map<std::string, std::string> Parameters;
-    static const size_t maxValueBytes = 64 * 1024;
+    static const size_t maxValueBytes = vitaLocalDataStoreMaxValueBytes;
     static const size_t maxSortedRecords = 4096;
     std::string root;
 #if defined(RBX_HEADLESS_SERVER) && defined(RBX_PLATFORM_LINUX)

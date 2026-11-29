@@ -19,10 +19,17 @@ inline unsigned displayVblanks(unsigned cap) { return 60/supportedFrameCap(cap);
 struct UserPreferences {
     // Session-derived display identity; never persisted over the offline name.
     std::string accountUsername;
-    bool darkMode = true, bloxiconMode = false, acceptCircle = false;
+    // v1.2 defaults to the Bloxicon look (loader accents and in-game bar).
+    bool darkMode = true, bloxiconMode = true, acceptCircle = false;
+    unsigned ingameInterface = 0; // 0 = Bloxicon Vita interface, 1 = original Roblox top bar
     unsigned shoulderMode = 0, rearTouchMode = 0;
+    // v1.2 in-game action bindings (VitaBindings::Choice): quick chat on
+    // Triangle, shift lock on Square, Players on Select + Triangle.
+    unsigned bindQuickChat = 1, bindShiftLock = 2, bindPlayers = 4;
+    unsigned bindEmotes = 5; // 1.3 emote ring: Select + Square
     unsigned fpsCap = 30, renderDistance = 0;
     unsigned gameVolume = 100, musicVolume = 35;
+    unsigned audioBoost = 100; // percent; 100 = no boost
     bool buttonSounds = true;
     unsigned buttonVolume = 50;
     bool menuMusic = true, musicInGame = false, musicLoop = true;
@@ -46,8 +53,12 @@ inline bool preferenceValue(UserPreferences& s, const std::string& key, const st
     if(key=="dark_mode") s.darkMode=n!=0;
     else if(key=="bloxicon_mode") s.bloxiconMode=n!=0;
     else if(key=="accept_circle") s.acceptCircle=n!=0;
-    else if(key=="shoulder_mode") s.shoulderMode=clamp(0,3);
+    else if(key=="shoulder_mode") s.shoulderMode=clamp(0,4);
     else if(key=="rear_touch_mode") s.rearTouchMode=clamp(0,3);
+    else if(key=="bind_quick_chat") s.bindQuickChat=clamp(0,8);
+    else if(key=="bind_shift_lock") s.bindShiftLock=clamp(0,8);
+    else if(key=="bind_players") s.bindPlayers=clamp(0,8);
+    else if(key=="bind_emotes") s.bindEmotes=clamp(0,8);
     else if(key=="fps_cap") {
         const unsigned caps[]={0,20,30,40,60,90,120};
         if(std::find(std::begin(caps),std::end(caps),unsigned(n))==std::end(caps))return false;
@@ -55,6 +66,7 @@ inline bool preferenceValue(UserPreferences& s, const std::string& key, const st
     }
     else if(key=="render_distance") s.renderDistance=n==0?0:clamp(200,800);
     else if(key=="game_volume") s.gameVolume=clamp(0,100);
+    else if(key=="audio_boost") s.audioBoost=clamp(100,300);
     else if(key=="button_sounds") s.buttonSounds=n!=0;
     else if(key=="button_volume") s.buttonVolume=clamp(0,100);
     else if(key=="music_volume") s.musicVolume=clamp(0,100);
@@ -67,6 +79,7 @@ inline bool preferenceValue(UserPreferences& s, const std::string& key, const st
     else if(key=="show_fps") s.showFps=n!=0;
     else if(key=="fps_position") s.fpsPosition=clamp(0,4);
     else if(key=="show_chat_button") s.showChatButton=n!=0;
+    else if(key=="ingame_ui") s.ingameInterface=clamp(0,1);
     else if(key=="texture_quality") s.textureQuality=n<=256?256:512;
     else if(key=="post_effects") s.postEffects=n!=0;
     else if(key=="info_lookup_mode") s.infoLookupMode=clamp(0,3);
@@ -82,8 +95,11 @@ inline void writePreferences(std::ostream& out, const UserPreferences& s, bool p
     if(!placeOnly) out << "dark_mode="<<s.darkMode<<'\n'<<"bloxicon_mode="<<s.bloxiconMode<<'\n'<<"accept_circle="<<s.acceptCircle<<'\n'
         <<"menu_music="<<s.menuMusic<<'\n'<<"music_volume="<<s.musicVolume<<'\n'<<"music_loop="<<s.musicLoop<<'\n'
         <<"button_sounds="<<s.buttonSounds<<'\n'<<"button_volume="<<s.buttonVolume<<'\n'
-        <<"show_chat_button="<<s.showChatButton<<'\n';
+        <<"audio_boost="<<s.audioBoost<<'\n'
+        <<"show_chat_button="<<s.showChatButton<<'\n'
+        <<"ingame_ui="<<s.ingameInterface<<'\n'<<"ui_defaults=12\n";
     out <<"shoulder_mode="<<s.shoulderMode<<'\n'<<"rear_touch_mode="<<s.rearTouchMode<<'\n'
+        <<"bind_quick_chat="<<s.bindQuickChat<<'\n'<<"bind_shift_lock="<<s.bindShiftLock<<'\n'<<"bind_players="<<s.bindPlayers<<'\n'<<"bind_emotes="<<s.bindEmotes<<'\n'
         <<"fps_cap="<<s.fpsCap<<'\n'<<"render_distance="<<s.renderDistance<<'\n'<<"game_volume="<<s.gameVolume<<'\n'
         <<"music_in_game="<<s.musicInGame<<'\n'<<"camera_sensitivity="<<s.cameraSensitivity<<'\n'
         <<"stick_deadzone="<<s.stickDeadzone<<'\n'<<"invert_camera_y="<<s.invertCameraY<<'\n'

@@ -427,6 +427,8 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
     unsigned previous=~0u;
     uint64_t repeat=0,then=sceKernelGetSystemTimeWide();
     bool waitingRelease=true,waitingPreviewRelease=true,leaving=false,categoryFocus=false,paletteOpen=false;
+    // Packages tab: 0 = whole body, 1..5 = Torso, Left arm, Right arm, Left leg, Right leg.
+    unsigned limbTarget=0;
     size_t paletteSelected=0,palettePart=0;
     const auto& palette=avatarColorPalette();
     SceTouchPanelInfo panel={};
@@ -661,6 +663,30 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
         {
             if(tab.kind==VitaAvatar::Editor::Kind::Presets)
             { avatarSetPreset(selected,unsigned(tab.selected)); change=true; }
+            else if(tab.kind==VitaAvatar::Editor::Kind::Items && tab.category==VitaAvatar::Category::Package &&
+                    limbTarget>0 && tab.selected>0 && backend.limbMix() && tab.focusedItem())
+            {
+                const auto* item=tab.focusedItem();
+                if(!item->browseable(backend.testing()))
+                    localMessage="Original preview only. This item is not available to wear on this client.";
+                else {
+                    VitaAvatar::LimbMix mix=*backend.limbMix();
+                    const bool base=item->id==selected.slots[static_cast<unsigned>(VitaAvatar::Slot::Package)];
+                    mix.parts[limbTarget-1]=base?std::string():item->id;
+                    if(!backend.setLimbMix(mix)) localMessage=backend.status().empty()?"Body parts are busy. Try again.":backend.status();
+                    else localMessage=std::string(VitaAvatar::limbName(limbTarget-1))+(base?" now follows your body package.":" uses "+loaderDisplayText(item->name)+".");
+                }
+            }
+            else if(tab.kind==VitaAvatar::Editor::Kind::Items && tab.category==VitaAvatar::Category::Package &&
+                    limbTarget>0 && tab.selected==0 && backend.limbMix())
+            {
+                // Body-part mode: "None" resets only the chosen part instead of
+                // removing the whole body package.
+                VitaAvatar::LimbMix mix=*backend.limbMix();
+                mix.parts[limbTarget-1].clear();
+                if(!backend.setLimbMix(mix)) localMessage=backend.status().empty()?"Body parts are busy. Try again.":backend.status();
+                else localMessage=std::string(VitaAvatar::limbName(limbTarget-1))+" now follows your body package.";
+            }
             else if(tab.kind==VitaAvatar::Editor::Kind::Items)
             {
                 if(tab.selected==0)
@@ -682,6 +708,16 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
                 }
             }
         }
+        if((pressed&SCE_CTRL_SQUARE) && !categoryFocus && tab.kind==VitaAvatar::Editor::Kind::Items &&
+           tab.category==VitaAvatar::Category::Package && limbTarget>0 && backend.limbMix())
+        {
+            VitaAvatar::LimbMix mix=*backend.limbMix();
+            auto& part=mix.parts[limbTarget-1];
+            part=part==VitaAvatar::classicLimbId()?std::string():std::string(VitaAvatar::classicLimbId());
+            if(backend.setLimbMix(mix))
+                localMessage=std::string(VitaAvatar::limbName(limbTarget-1))+(part.empty()?" follows your body package.":" uses the classic block shape.");
+            pressed&=~SCE_CTRL_SQUARE;
+        }
         if((pressed&SCE_CTRL_SQUARE) && !categoryFocus && tab.kind==VitaAvatar::Editor::Kind::Items)
         { VitaAvatar::Editor::removeCategory(selected,tab.category,backend.catalog()); change=true; }
         if((pressed&(SCE_CTRL_CROSS|SCE_CTRL_SQUARE)) && tab.kind==VitaAvatar::Editor::Kind::Saved)
@@ -695,6 +731,10 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
         }
         loaderUiSounds().outcome(false,menu.index()!=oldTab||menu.tab().selected!=oldSelected||categoryFocus!=oldCategoryFocus||paletteSelected!=oldPalette,
             paletteOpen!=oldPaletteOpen,now);
+        const bool packageTab=tab.kind==VitaAvatar::Editor::Kind::Items && tab.category==VitaAvatar::Category::Package &&
+            !categoryFocus && backend.limbMix();
+        if(!packageTab) limbTarget=0;
+        else if(pressed&SCE_CTRL_TRIANGLE) { limbTarget=(limbTarget+1)%6; localMessage.clear(); pressed&=~SCE_CTRL_TRIANGLE; }
         const bool resetView=(pressed&SCE_CTRL_TRIANGLE)!=0;
 #ifdef __vita__
         renderDt=std::min(.1f,renderDt+dt);
@@ -721,7 +761,19 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
         // A single visible status in the shared header leaves the preview and
         // 44px action row uncluttered. Detailed errors stay beside the character.
         const std::string feedbackTitle=avatarFeedbackTitle(feedbackState,backend.selection().enabled);
-        const std::string feedbackDetail=(problem || feedbackState==VitaAvatar::EditorBackend::Feedback::Updating || !localMessage.empty()) ? feedback : avatarCategoryHelp(tab,categoryFocus);
+        std::string limbHelp;
+        if(packageTab) {
+            if(limbTarget==0) limbHelp="Whole body. Triangle: pick one body part to mix packages.";
+            else {
+                const auto& part=backend.limbMix()->parts[limbTarget-1];
+                const auto* from=part.empty()||part==VitaAvatar::classicLimbId()?nullptr:backend.catalog().find(part);
+                limbHelp=std::string(VitaAvatar::limbName(limbTarget-1))+": "+(part.empty()?std::string("from body package"):
+                    part==VitaAvatar::classicLimbId()?std::string("classic"):(from?loaderDisplayText(from->name):std::string("unavailable")))+
+                    ". Confirm: use this package. Square: classic.";
+            }
+        }
+        const std::string feedbackDetail=(problem || feedbackState==VitaAvatar::EditorBackend::Feedback::Updating || !localMessage.empty()) ? feedback :
+            (limbHelp.empty()?std::string(avatarCategoryHelp(tab,categoryFocus)):limbHelp);
         drawChrome(PageAvatar,settings,feedbackDetail==feedbackTitle?feedbackTitle:feedbackTitle+" / "+feedbackDetail);
         const auto& preview=VitaAvatar::Editor::preview;
         uiRoundRect(preview.x,preview.y,preview.w,preview.h,10,kUiPanel);
@@ -857,7 +909,7 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
                         VitaAvatar::Profile candidate=outfit; avatarSetPreset(candidate,unsigned(index));
                         equipped=outfit.enabled && outfit.customColors && outfit.colors==candidate.colors;
                     }
-                    if(!index) uiText(box.x+12,box.y+50,"Use game appearance",kUiMuted,18,box.w-24);
+                    if(!index) uiText(box.x+12,box.y+50,"Each game's colors",kUiMuted,18,box.w-24);
                     uiTextEllipsized(box.x+12,box.y+box.h-32,name,kUiText,20,box.w-24,focus);
                 }
                 else
@@ -927,7 +979,15 @@ std::string showAvatarEditor(Sampler& sampler,const RuntimeSettings& settings,Vi
                 uiText(650,88,"Page "+std::to_string(base/pageSize+1)+" / "+
                     std::to_string((tab.count()+pageSize-1)/pageSize),kUiMuted,16,152);
         }
-        if(tab.kind==VitaAvatar::Editor::Kind::Items && !categoryFocus)
+        const std::string partLabel=std::string("Part: ")+(limbTarget?VitaAvatar::limbName(limbTarget-1):"Whole body");
+        if(packageTab)
+            hints.draw(Design::margin,Design::promptsY,936,{
+                {RBX::SDLK_GAMEPAD_BUTTONA,limbTarget?"Use for part":avatarPrimaryAction(tab,outfit,false)},
+                {RBX::SDLK_GAMEPAD_BUTTONX,limbTarget?"Classic part":"Clear items"},
+                {RBX::SDLK_GAMEPAD_BUTTONY,partLabel.c_str()},
+                {RBX::SDLK_GAMEPAD_BUTTONL1,"Tabs",RBX::SDLK_GAMEPAD_BUTTONR1},
+                {RBX::SDLK_GAMEPAD_BUTTONB,"Done"}},13);
+        else if(tab.kind==VitaAvatar::Editor::Kind::Items && !categoryFocus)
             hints.draw(Design::margin,Design::promptsY,936,{
                 {RBX::SDLK_GAMEPAD_BUTTONA,avatarPrimaryAction(tab,outfit,false)},
                 {RBX::SDLK_GAMEPAD_BUTTONX,"Clear items"},

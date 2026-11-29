@@ -7,6 +7,7 @@
 #include "rbx/VitaLoadingWorkers.h"
 #include "util/VitaWorkerAffinity.h"
 #pragma once
+#include "util/BloxiconPasses.h"
 #include "Utf8Text.h"
 #include <map>
 #include <set>
@@ -37,6 +38,7 @@
 #include "LoaderSettings.h"
 #include "LoaderControlRouting.h"
 #include "LoaderMusic.h"
+#include "LoaderFrameStats.h"
 #include "LoaderRenderCadence.h"
 #include "LoaderStateWriter.h"
 #include "LoaderUISounds.h"
@@ -47,6 +49,10 @@
 #include "AvatarEditorModel.h"
 #include "AvatarWorkProfile.h"
 #include "VitaAccount.h"
+#include "VitaLogUpload.h"
+#include "VitaUpdate.h"
+#include "VitaAutoInstall.h"
+#include "VitaPrebake.h"
 #include "VitaBadgeSync.h"
 #include "AvatarPackInstall.h"
 #include "AvatarServerCatalogue.h"
@@ -209,6 +215,8 @@ struct LoaderGlyph
     int width = 0, height = 0, bearingX = 0, bearingY = 0, advance = 0;
 };
 
+// 1.3.1: alpha for the next LoaderFont::draw (the PS3-style text shadow pass).
+inline unsigned char& loaderTextAlpha(){static unsigned char a=255;return a;}
 class LoaderFont
 {
     GLuint texture = 0;
@@ -473,7 +481,7 @@ public:
         glBindTexture(GL_TEXTURE_2D, texture);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glColor4ub((color >> 16) & 255, (color >> 8) & 255, color & 255, 255);
+        glColor4ub((color >> 16) & 255, (color >> 8) & 255, color & 255, loaderTextAlpha());
 
         const auto& glyphs = strike(pixels, bold).glyphs;
         x = std::round(x);
@@ -569,8 +577,11 @@ public:
             return ready;
         attempted = true;
 
-        const std::string dataPath = std::string("ux0:/data/Bloxicon/ui2016/") + name;
-        const std::string appPath = std::string("app0:/ui2016/") + name;
+        // "content/..." names come from the runtime content (pack or overlay),
+        // e.g. the original 2016 shift lock art; other names are loader art.
+        const bool content = std::strncmp(name, "content/", 8) == 0;
+        const std::string dataPath = std::string(content ? "ux0:/data/Bloxicon/" : "ux0:/data/Bloxicon/ui2016/") + name;
+        const std::string appPath = std::string(content ? "app0:/" : "app0:/ui2016/") + name;
         const char* paths[] = {dataPath.c_str(), appPath.c_str(), NULL};
 
         for (const char* path: paths)
@@ -1003,6 +1014,17 @@ inline void uiRoundFill(float x, float y, float w, float h, float radius, unsign
 
 inline void uiRoundGradient(const Design::Rect& box,float radius,unsigned top,unsigned bottom);
 
+// 1.3.1: PS3-style soft drop shadow shared by every card, panel and button:
+// four widening, fading layers, a little lower than the element.
+inline void uiSoftShadow(float x,float y,float w,float h,float radius,unsigned char strength)
+{
+    for(int layer=4;layer>=1;--layer){
+        const float spread=1.5f*float(layer);
+        const unsigned alpha=unsigned(strength)*unsigned(5-layer)/10u;
+        uiRoundFill(x-spread,y+2.f+spread*.5f,w+spread*2.f,h+spread*1.5f,radius+spread,Design::shadowColor,(unsigned char)std::min(255u,alpha));
+    }
+}
+
 inline void uiRoundRect(float x, float y, float w, float h, float radius, unsigned color)
 {
     const auto box=Geometry::snapped({x,y,w,h});x=box.x;y=box.y;w=box.w;h=box.h;
@@ -1011,12 +1033,13 @@ inline void uiRoundRect(float x, float y, float w, float h, float radius, unsign
     radius=std::max(0.f,std::min(radius,std::min(w,h)*.5f));
     const bool elevated=Design::elevatedSurface(w,h,color);
     const bool glass=elevated&&Design::bloxiconMode&&radius>1;
-    if(elevated){
-        uiRoundFill(x-2,y+2,w+4,h+3,radius+2,Design::shadowColor,Design::darkMode?25:15);
-        uiRoundFill(x-1,y+1,w+2,h+2,radius+1,Design::shadowColor,Design::darkMode?68:37);
-    }
+    if(elevated)uiSoftShadow(x,y,w,h,radius,Design::darkMode?96:52);
     if(glass)uiRoundGradient(box,radius,Design::glassTop(color),Design::glassBottom(color));
     else uiRoundFill(x,y,w,h,radius,color);
+    if(elevated&&w>2*radius+4){
+        uiRect(x+radius,y+1,w-2*radius,1,0xffffff,Design::darkMode?34:70);
+        uiRoundFill(x+2,y+2,w-4,std::min(h*.38f,28.f),std::max(0.f,radius-2),0xffffff,Design::darkMode?7:12);
+    }
     if(Design::outlinedSurface(color) && w>3 && h>3) {
         const auto border=Design::line;
         glEnable(GL_BLEND);
@@ -1048,6 +1071,7 @@ inline void uiRoundGradient(const Design::Rect& box,float radius,unsigned top,un
     glEnd();glDisable(GL_BLEND);
 }
 
+inline void uiFocusFrame(const Design::Rect& rawBox, unsigned color,float radius);
 inline void uiButtonRect(const Design::Rect& rawBox,bool selected=false,bool enabled=true)
 {
     const auto box=Geometry::snapped(rawBox);if(box.w<4||box.h<4)return;
@@ -1056,18 +1080,29 @@ inline void uiButtonRect(const Design::Rect& rawBox,bool selected=false,bool ena
     if(selected&&enabled)
         uiRoundFill(box.x-2,box.y-2,box.w+4,box.h+4,radius+2,Design::focus,
             Design::focusGlowAlpha(sceKernelGetSystemTimeWide()));
-    uiRoundFill(box.x-1,box.y+2,box.w+2,box.h+2,radius+1,0x000000,paint.outerShadow);
-    uiRoundFill(box.x,box.y+2,box.w,box.h+1,radius,0x000000,paint.innerShadow);
+    uiSoftShadow(box.x,box.y,box.w,box.h,radius,(unsigned char)std::min(255u,unsigned(paint.outerShadow)+unsigned(paint.innerShadow)));
     uiRoundFill(box.x,box.y,box.w,box.h,radius,paint.edge);
     uiRoundGradient({box.x+1,box.y+1,box.w-2,box.h-2},std::max(0.f,radius-1),paint.top,paint.bottom);
     uiRoundFill(box.x+2,box.y+2,box.w-4,(box.h-4)*.42f,std::max(0.f,radius-2),0xffffff,paint.gloss);
     uiRect(box.x+radius,box.y+2,box.w-2*radius,1,0xffffff,enabled?32:8);
     uiRect(box.x+radius,box.y+box.h-2,box.w-2*radius,1,0xffffff,enabled?8:4);
+    // Focus may rest on an unavailable control; keep it visible but quiet.
+    if(selected&&!enabled)uiFocusFrame(box,Design::muted,radius);
 }
 
 inline void uiFocusFrame(const Design::Rect& rawBox, unsigned color = Design::focus,float radius=Design::cornerRadius)
 {
     const auto box=Geometry::snapped(rawBox);
+    if(color==Design::focus){
+        // Three widening, fading white layers, pulsing with the focus glow.
+        const unsigned pulse=Design::focusGlowAlpha(sceKernelGetSystemTimeWide());
+        for(int layer=3;layer>=1;--layer){
+            const float spread=2.5f*float(layer);
+            const unsigned alpha=(pulse+12u)*unsigned(4-layer)/6u;
+            uiRoundFill(box.x-spread,box.y-spread,box.w+spread*2.f,box.h+spread*2.f,
+                Design::surfaceRadius(radius)+spread,0xffffff,(unsigned char)std::min(255u,alpha));
+        }
+    }
     const float edge = Design::focusWidth;
     radius=Design::surfaceRadius(radius);
     radius=std::max(0.f,std::min(radius,std::min(box.w,box.h)*.5f));
@@ -1105,18 +1140,77 @@ inline void uiFocusFrame(const Design::Rect& rawBox, unsigned color = Design::fo
     glDisable(GL_BLEND);
 }
 
+inline void uiTextRaw(float x, float y, const std::string& value, unsigned color, float pixels,
+    float maxWidth = 0, bool bold = false);
+// PS3 XMB style: light text sits on a soft shadow one pixel down and right.
+// Dark text (light theme) is drawn as before.
 inline void uiText(float x, float y, const std::string& value, unsigned color, float pixels,
     float maxWidth = 0, bool bold = false)
+{
+    const unsigned r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+    if ((r * 3 + g * 6 + b) / 10 >= 170 && pixels >= 14)
+    {
+        loaderTextAlpha() = 110;
+        uiTextRaw(x + 1, y + 1, value, 0x000000, pixels, maxWidth, bold);
+        loaderTextAlpha() = 255;
+    }
+    uiTextRaw(x, y, value, color, pixels, maxWidth, bold);
+}
+inline void uiTextRaw(float x, float y, const std::string& value, unsigned color, float pixels,
+    float maxWidth, bool bold)
 {
     // Fractional centered layouts must not soften every glyph on the native
     // display. Preserve font coverage, but snap the glyph origin to pixels.
     std::string displayStorage;
-    loaderFont().draw(std::round(x), std::round(y), RBX::Bloxicon::displayText(value,displayStorage), color, pixels, maxWidth, bold);
+    const std::string& shown = RBX::Bloxicon::displayText(value,displayStorage);
+    float size = pixels;
+    if (maxWidth > 0 && pixels > 0)
+    {
+        // A label wider than its box used to be cut mid-word. Shrink it a
+        // little first (kept vertically centred on the authored line), and
+        // fall back to an ellipsis only when that is still not enough.
+        const float width = loaderFont().measure(shown, pixels, 120, bold);
+        if (width > maxWidth)
+        {
+            size = std::max(pixels * 0.85f, pixels * maxWidth / width);
+            const float yOffset = (pixels - size) * 0.5f;
+            std::string fitted = shown;
+            if (loaderFont().measure(shown, size, 120, bold) > maxWidth)
+            {
+                const std::string suffix = "...";
+                const float suffixWidth = loaderFont().measure(suffix, size, 120, bold);
+                size_t low = 0, high = std::min<size_t>(VitaText::count(shown), 120);
+                while (low < high)
+                {
+                    const size_t middle = low + (high - low + 1) / 2;
+                    if (loaderFont().measure(shown, size, middle, bold) + suffixWidth <= maxWidth) low = middle;
+                    else high = middle - 1;
+                }
+                fitted.resize(VitaText::prefixBytes(shown, low));
+                while (!fitted.empty() && fitted.back() == ' ') fitted.pop_back();
+                fitted += suffix;
+            }
+            loaderFont().draw(std::round(x), std::round(y + yOffset), fitted, color, size, maxWidth, bold);
+            return;
+        }
+    }
+    loaderFont().draw(std::round(x), std::round(y), shown, color, size, maxWidth, bold);
 }
 
 inline std::string loaderDisplayText(const std::string& value)
 {
     return VitaText::display(value);
+}
+// First visible letter of a title as uiText will show it (after the
+// Bloxicon display mapping), for artwork fallbacks.
+inline std::string titleInitial(const std::string& title)
+{
+    // The first ASCII letter or digit as the font draws it (after the
+    // Bloxicon display mapping). Leading symbols, invisible marks or
+    // unsupported characters showed as "?" or stray glyphs on game cards.
+    std::string storage;const std::string& shown=RBX::Bloxicon::displayText(VitaText::display(title),storage);
+    for(unsigned char c:shown)if(std::isalnum(c))return std::string(1,char(std::toupper(c)));
+    return std::string();
 }
 
 inline std::string ellipsizedText(const std::string& value, float pixels, float maxWidth, bool bold = false)
@@ -1468,8 +1562,10 @@ inline const char* pageCaption(LoaderPage page)
 inline std::string installedSourceLabel(const std::string& source)
 {
     // Keep filesystem/archive implementation labels out of the player-facing UI.
+    if (source == "YOUR FILES") return "Your file (my-places folder)";
     if (source == "MY LEVELS") return "Downloaded game";
     if (source == "INSTALLED") return "Built-in game";
+    if (source == "BLOXICON ARCHIVE" || source == "Bloxicon archive") return "Bloxicon archive";
     return source.empty() ? "Installed game" : loaderDisplayText(source);
 }
 
@@ -1488,7 +1584,8 @@ inline const char* catalogCategoryLabel(const CatalogItem& item)
 enum CatalogCategoryFilter
 {
     CatalogAll,
-    CatalogUploaded,
+    CatalogNewUploads,  // v1.2: community uploads, newest first
+    CatalogOriginals,   // v1.2: games made for the Vita (website "Originals")
     CatalogVitaTested,
     CatalogTesterRecommended,
     CatalogCategoryCount
@@ -1496,11 +1593,12 @@ enum CatalogCategoryFilter
 
 // Vita's XML object graph can use many times the source file size in RAM.
 // Keep this as a device launch guard; server hosting retains its own limits.
-static const unsigned long long kVitaLocalPlaceLimitBytes = 30ull * 1024ull * 1024ull;
+// The bound follows the heap granted at boot (30 MiB normal, 80 MiB enlarged).
+#include "VitaPlaceLimits.h"
 
 inline const char* catalogFilterLabel(unsigned category)
 {
-    static const char* labels[]={"All games","Uploaded games","Tested games","Tester picks"};
+    static const char* labels[]={"All games","New uploads","Originals","Tested","Tester picks"};
     return labels[std::min<unsigned>(category,CatalogCategoryCount-1)];
 }
 
@@ -1508,9 +1606,12 @@ inline bool catalogCategoryMatches(const CatalogItem& item,unsigned category)
 {
     if(category==CatalogVitaTested)return item.vitaTested;
     if(category==CatalogTesterRecommended)return item.vitaTested&&item.vitaStatus=="verified"&&item.testerRecommended;
-    if(category==CatalogUploaded)return !item.uploadedBy.empty();
+    if(category==CatalogNewUploads)return !item.uploadedBy.empty();
+    if(category==CatalogOriginals)return item.vitaOriginal;
     return true;
 }
+// Newest community upload first; unknown upload times keep index order last.
+inline bool catalogNewerUpload(const CatalogItem& a,const CatalogItem& b){return a.uploadedAt>b.uploadedAt;}
 
 struct CatalogFilterQuery {
     unsigned category;
@@ -1542,15 +1643,21 @@ inline std::vector<CatalogItem> filterCatalogView(const std::vector<CatalogItem>
     const std::string& query,unsigned category,const std::string& year=std::string()) {
     const CatalogFilterQuery keep(query,category,year);std::vector<CatalogItem> result;
     for(const auto& item:all)if(keep(item))result.push_back(item);
+    if(category==CatalogNewUploads)std::stable_sort(result.begin(),result.end(),catalogNewerUpload);
     return result;
 }
 inline CatalogIndexedView<CatalogItem> filterCatalogView(const CatalogIndexedView<CatalogItem>& all,
     const std::string& query,unsigned category,const std::string& year=std::string()) {
     const CatalogFilterQuery keep(query,category,year);
+    if(category==CatalogNewUploads)return all.filtered(keep).sorted(catalogNewerUpload);
     return keep.all()?all:all.filtered(keep);
 }
 
 inline Design::Rect catalogYearFilterRect() { return {716, Design::contentTop, 232, Design::controlHeight}; }
+// Discover shares its year chip row with the Requests chip.
+inline Design::Rect discoverYearFilterRect() { return {824, Design::contentTop, 124, Design::controlHeight}; }
+// v1.2: opens the shared Game requests board (LoaderGameRequestsView.inl).
+inline Design::Rect catalogRequestsRect() { return {700, Design::contentTop, 116, Design::controlHeight}; }
 inline Design::Rect librarySearchRect() { return {484,Design::contentTop,224,Design::controlHeight}; }
 
 inline bool validCatalogYear(const std::string& year)
@@ -1561,7 +1668,8 @@ inline bool validCatalogYear(const std::string& year)
 
 inline Design::Rect catalogFilterRect(unsigned index)
 {
-    static const float widths[CatalogCategoryCount] = {132, 168, 184, 188};
+    // 12 + 112+148+120+100+140 + 4 gaps = 664 .. Requests 700 .. year 824-948.
+    static const float widths[CatalogCategoryCount] = {112, 148, 120, 100, 140};
     float x = Design::margin;
     index = std::min<unsigned>(index, CatalogCategoryCount - 1);
     for (unsigned i = 0; i < index; ++i) x += widths[i] + Design::gap;
@@ -1665,6 +1773,15 @@ inline void drawHeaderGlass(float x,float y,float w,float h)
     glDisable(GL_BLEND);
 }
 
+// True while a loader screen is shown over a running game (Select+Triangle
+// players overlay): the launcher's page tabs cannot be used there, so hide them.
+inline bool& loaderChromeInGame() { static bool value=false; return value; }
+// 1.3.1: set by "Back to game" (Start) inside a nested in-game screen;
+// every screen above it returns at once until the game is back.
+inline bool& loaderReturnToGame() { static bool value=false; return value; }
+inline void drawUpdateChip(LoaderPage page); // LoaderUpdateView.inl
+inline bool updateChipVisible();
+inline Design::Rect updateChipRect(LoaderPage page);
 inline void drawChrome(LoaderPage page, const RuntimeSettings& settings, const std::string& status,
                        const std::string& titleOverride = {})
 {
@@ -1698,11 +1815,18 @@ inline void drawChrome(LoaderPage page, const RuntimeSettings& settings, const s
     const bool important=brief.compare(0,8,"sign in ")==0||
         brief.find("failed")!=std::string::npos||brief.find("could not")!=std::string::npos||
         brief.find("cannot")!=std::string::npos||brief.find("offline")!=std::string::npos||brief.find("expired")!=std::string::npos;
-    if(important)uiTextEllipsized(420,18,status,Design::headerMuted,18,328);
+    // Only My games / Discover keep a pager at the header's right edge.
+    const bool updateChip=!loaderChromeInGame()&&updateChipVisible();
+    if(important)uiText(420,18,status,Design::headerMuted,18,((page==PagePlay||page==PageCatalog)?328.f:528.f)-(updateChip?updateChipRect(page).w+16.f:0.f));
+    if(updateChip)drawUpdateChip(page);
     (void)settings;
 
     uiRect(0,Design::tabsTop,960,544-Design::tabsTop,Design::surface);
     uiRect(0, Design::tabsTop, 960, 1, kUiLine);
+    if(loaderChromeInGame()){
+        uiText(Design::margin,510,"In game  /  Circle returns to the game",kUiMuted,18,600);
+        return;
+    }
     for (unsigned i = 0; i < PageCount; ++i)
     {
         const LoaderPage tabPage = loaderPageAtTab(i);
@@ -1765,9 +1889,19 @@ inline void drawLoaderPageArrows(float top, bool canPrevious, bool canNext,
     uiButtonRect(next,false,canNext);
     uiText(previous.x+15,previous.y+10,"<",canPrevious?kUiToolbar:0x8694a0,24,22,true);
     uiText(next.x+15,next.y+10,">",canNext?kUiToolbar:0x8694a0,24,22,true);
-    const auto label=ellipsizedText(pageLabel,16,64,true);
-    const float labelWidth=loaderFont().measure(label,16,120,true);
-    uiText(816+(80-labelWidth)*.5f,top+14,label,kUiText,16,labelWidth,true);
+    // Three-digit page counts ("12 / 103") were cut to "1 / 1...": use the
+    // whole box, then tighten the separator, then a smaller size, before any
+    // ellipsis.
+    std::string shown=pageLabel;
+    float pixels=16;
+    if(loaderFont().measure(shown,pixels,200,true)>74){
+        std::string tight;for(char c:shown)if(c!=' ')tight+=c;
+        shown=tight;
+        if(loaderFont().measure(shown,pixels,200,true)>74)pixels=14;
+    }
+    const auto label=ellipsizedText(shown,pixels,74,true);
+    const float labelWidth=loaderFont().measure(label,pixels,120,true);
+    uiText(816+(80-labelWidth)*.5f,top+(pixels<16?15:14),label,kUiText,pixels,labelWidth,true);
 }
 
 static const size_t catalogPageSize = Design::pageSize;
@@ -1846,7 +1980,7 @@ inline void drawLoaderStatusScreen(const std::string& eyebrow,
     centered(eyebrow,eyebrowY,18,Design::muted,true);
     const std::string name=loaderDisplayText(title);
     float pixels=30;std::vector<std::string> names;
-    for(;;){names=Geometry::paragraphLines(name,textWidth,4096,[&](const std::string& line){return loaderFont().measure(line,pixels,120,true);});
+    for(;;){names=Geometry::balancedLines(name,textWidth,4096,[&](const std::string& line){return loaderFont().measure(line,pixels,120,true);});
         if(names.size()<=2||pixels<=18)break;pixels-=2;}
     const size_t visible=std::min(size_t(3),names.size()),pages=(names.size()+2)/3;
     const size_t first=pages>1?size_t(sceKernelGetSystemTimeWide()/4000000)%pages*3:0;
@@ -2068,6 +2202,9 @@ class HomeArtwork
 
 public:
     void beginFrame(){mayStart=mayUpload=true;}
+    // True while this slot's picture may still appear (no letter fallback yet).
+    bool loading(unsigned slot)const{const Entry& e=entries[std::min<unsigned>(slot,3)];
+        return e.pending||(!e.attempted&&!e.imagePath.empty())||e.request.busy();}
     void pause(){for(auto& entry:entries)entry.request.pause();}
     void invalidate()
     {
@@ -2134,8 +2271,11 @@ inline const HomeTitleLayout& homeTitleLayout(unsigned slot,const std::string& n
     title.name=name;title.width=width;title.size=size;
     const auto display=loaderDisplayText(detailTitle(name));
     for(;;){
-        title.lines=Geometry::paragraphLines(display,width,4096,[&](const std::string& line){return loaderFont().measure(line,title.size,120,true);});
-        if(title.lines.size()<=3||title.size<=18)break;
+        title.lines=Geometry::balancedLines(display,width,4096,[&](const std::string& line){return loaderFont().measure(line,title.size,120,true);});
+        // Shrink before a single long word ("Bloxiconity_1dev3") is cut mid-word.
+        std::string joined;for(const auto& line:title.lines)joined+=(joined.empty()?"":" ")+line;
+        const bool splitWord=display.find(joined)==std::string::npos;
+        if((title.lines.size()<=3&&!splitWord)||title.size<=18)break;
         title.size-=2;
     }
     return title;
@@ -2154,11 +2294,11 @@ inline void drawHome(const RuntimeSettings& settings, const std::vector<Place>& 
     if (featured != Home::noPlace && featured < local.size())
     {
         const Place& place = local[featured];
-        if (!artwork.draw(0, place, 20, 68, 200, 200))
+        if (!artwork.draw(0, place, 20, 68, 200, 200) && !artwork.loading(0))
         {
-            const std::string initial=loaderDisplayText(detailTitle(place.name)).substr(0,1);
-            const float width=loaderFont().measure(initial.empty()?"G":initial,32,120,true);
-            uiText(20+(200-width)*.5f,152,initial.empty()?"G":initial,kUiMuted,32,width,true);
+            const std::string initial=titleInitial(detailTitle(place.name));
+            const float width=loaderFont().measure(initial,32,120,true);
+            if(!initial.empty())uiText(20+(200-width)*.5f,152,initial,kUiMuted,32,width,true);
         }
         uiText(232,80,"Continue playing",kUiMuted,20,384);
         const auto& layout=homeTitleLayout(0,place.name,384,30);
@@ -2201,7 +2341,7 @@ inline void drawHome(const RuntimeSettings& settings, const std::vector<Place>& 
             slot == 2 ? "Discover games" : "Active servers",
             kUiText, 24, box.w - 76, true);
         uiText(box.x + 64, box.y + stack.detailY, slot == 1 ? "Chat and friend requests" :
-            slot == 2 ? "Find and install games" : "Browse games and players",
+            slot == 2 ? "Find and install games" : "Join live games",
             kUiMuted, 18, box.w - 80);
     }
 
@@ -2228,8 +2368,9 @@ inline void drawHome(const RuntimeSettings& settings, const std::vector<Place>& 
         const Place& place = local[shelf[focus.shelfPage * 3 + i]];
         drawHomeCard(slot, focus.slot == slot);
         uiRoundRect(box.x + 8, box.y + 8, 88, 88, Design::imageRadius, Design::subtle);
-        if (!artwork.draw(1 + static_cast<unsigned>(i), place, box.x + 8, box.y + 8, 88, 88)) {
-            const auto initial=loaderDisplayText(detailTitle(place.name)).substr(0,1);
+        if (!artwork.draw(1 + static_cast<unsigned>(i), place, box.x + 8, box.y + 8, 88, 88) &&
+            !artwork.loading(1 + static_cast<unsigned>(i))) {
+            const auto initial=titleInitial(detailTitle(place.name));
             const float width=loaderFont().measure(initial,32,120,true);
             uiText(box.x+8+(88-width)*.5f,box.y+36,initial,kUiMuted,32,width,true);
         }
@@ -2350,6 +2491,9 @@ inline void chooseServerName(const RuntimeSettings& settings)
 
 inline LoaderPage& queuedLoaderPage(){static LoaderPage page=PageCount;return page;}
 inline bool queueLoaderTab(float x,float y,LoaderPage current){
+    // Over a running game the tabs are hidden; a queued page would close
+    // every later in-game Friends/Find screen at once.
+    if(loaderChromeInGame())return false;
     if(x<0 || x>=960 || y<Design::tabsTop || y>=544)return false;
     // Every tab leads to its section root, including the current section when
     // this helper is called from a child screen.
@@ -2370,6 +2514,8 @@ inline bool loaderMenuRedraw(LoaderRenderCadence& cadence,const SceCtrlData& pad
     loaderMusicTick();sceKernelDelayThread(cadence.pollDelay(now));return false;
 }
 #endif
+
+#include "LoaderUpdateView.inl"
 
 template<class Sampler>
 void showContentPacks(Sampler& sampler,const RuntimeSettings& settings){
@@ -2593,6 +2739,25 @@ struct GameDetailButton
         : label(label), action(action), color(color) {}
 };
 
+// 1-5 star place rating (Bloxicon account bearer token; native clients skip CSRF).
+struct PlaceRatingReply { bool known=false; unsigned tenths=0,count=0; int mine=0; };
+inline PlaceRatingReply submitPlaceRating(const std::string& service,const std::string& bearer,const std::string& gameId,
+    unsigned stars,const std::atomic<bool>& cancel)
+{
+    const std::string route="/api/v1/games/"+gameId+"/rating";
+    const auto reply=VitaAccount::request(service,route.c_str(),"{\"stars\":"+std::to_string(stars)+"}",bearer,cancel,"",true,4096,15000L);
+    PlaceRatingReply result;
+    if(reply.IsObject()&&reply.HasMember("my_rating")&&reply["my_rating"].IsInt())result.mine=reply["my_rating"].GetInt();
+    if(reply.IsObject()&&reply.HasMember("rating")&&reply["rating"].IsObject()){
+        const auto& r=reply["rating"];
+        if(r.HasMember("average")&&r["average"].IsNumber()&&r.HasMember("count")&&r["count"].IsUint()){
+            const double average=r["average"].GetDouble();
+            if(average>=1.0&&average<=5.0&&r["count"].GetUint()){result.known=true;result.tenths=unsigned(average*10.0+0.5);result.count=r["count"].GetUint();}
+        }
+    }
+    return result;
+}
+
 template<class Sampler>
 GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& settings,LoaderPage originPage,
     const std::string& name,const std::string& localPath,const std::string& localSource,const CatalogItem* catalogItem,bool forceInfo=false)
@@ -2607,16 +2772,16 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
     request.lookupArchive=installed&&archive.catalogueGameId.empty();
     DetailsMedia media=request.cached;
     const auto bytes=installed?fileSize(localPath):archive.size;
-    const bool tooLarge=installed&&bytes>kVitaLocalPlaceLimitBytes;
+    const bool tooLarge=installed&&bytes>VitaPlaceLimits::localPlayBytes();
     const std::string title=loaderDisplayText(detailTitle(name));
     float titleSize=26;
     std::vector<std::string> names;
     for(;;){
-        names=Geometry::paragraphLines(title,280,4096,[&](const std::string& line){return loaderFont().measure(line,titleSize,120,true);});
+        names=Geometry::balancedLines(title,280,4096,[&](const std::string& line){return loaderFont().measure(line,titleSize,120,true);});
         if(names.size()<=4||titleSize<=18)break;
         titleSize-=2;
     }
-    const std::string downloadSize=detailSizeText(bytes),localSize=installed?detailSizeText(fileSize(VitaPlaceCache::dataPath(localPath))):"Not installed";
+    const std::string downloadSize=detailSizeText(bytes),localSize=!installed?"Not installed":[&]{const auto saved=fileSize(VitaPlaceCache::dataPath(localPath));return saved?detailSizeText(saved):std::string("None yet");}();
     const std::string source=installedSourceLabel(archive.source.empty()?localSource:archive.source);
     const std::string installLabel=installState==CatalogUpdateAvailable?"Update ready":installed?"Installed":"Not installed";
     const Design::Rect previewToggle{340,322,592,44};
@@ -2625,6 +2790,12 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
     else buttons.push_back({"Install",DetailInstall,kUiGreen});
     if(installState==CatalogUpdateAvailable)buttons.push_back({"Update",DetailUpdate,kUiBlue});
     const size_t favoriteIndex=buttons.size();buttons.push_back({"Favorite",DetailBack,kUiToolbar});
+    const bool canRate=!archive.catalogueGameId.empty()&&archive.catalogueGameId.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")==std::string::npos&&
+        VitaAccount::connector().connected();
+    const size_t rateIndex=canRate?buttons.size():size_t(-1);
+    if(canRate)buttons.push_back({"Rate",DetailBack,kUiToolbar});
+    bool rateMode=false,ratePending=false;unsigned rateStars=4;std::string rateLabel;
+    LoaderAsyncTask<PlaceRatingReply> rateTask;
     if(removable)buttons.push_back({"Remove",DetailRemove,Design::danger});
     const float gap=8,width=(936.f-gap*float(buttons.size()-1))/float(buttons.size());
     bool favorite=isFavorite(name),confirmRemove=false,wasTouch=false,pending=false,requested=false,sizeWarning=false,previewRetried=false;
@@ -2670,7 +2841,23 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
         }
         if(boundary.suppress(pad.buttons,wasTouch))pressed=0;
         const auto now=sceKernelGetSystemTimeWide();const unsigned nav=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN|SCE_CTRL_LEFT|SCE_CTRL_RIGHT);
-        if(!boundary.blocked()&&nav&&(nav!=oldNav||now>=repeatAt)){pressed|=nav;repeatAt=now+180000;}oldNav=nav;
+        if(!boundary.blocked()&&nav&&(nav!=oldNav||now>=repeatAt)){pressed|=nav;repeatAt=now+(nav!=oldNav?260000:90000);}oldNav=nav;
+        if(rateMode&&pressed){
+            if(pressed&SCE_CTRL_CIRCLE)rateMode=false;
+            else if(pressed&SCE_CTRL_LEFT){if(rateStars>1)--rateStars;}
+            else if(pressed&SCE_CTRL_RIGHT){if(rateStars<5)++rateStars;}
+            else if(pressed&SCE_CTRL_CROSS){
+                std::string service,bearer;rateMode=false;
+                if(VitaAccount::connector().communitySession(service,bearer)){
+                    const std::string gameId=archive.catalogueGameId;const unsigned stars=rateStars;
+                    ratePending=rateTask.start(scheduleDetailsTask,[service,bearer,gameId,stars](const std::atomic<bool>& cancel){
+                        return submitPlaceRating(service,bearer,gameId,stars,cancel);});
+                    rateLabel=ratePending?"":"Try again";
+                }else rateLabel="Sign in";
+                loaderUiSounds().play(UiSound::Press);
+            }
+            pressed=0;
+        }
         if(pressed&SCE_CTRL_CIRCLE){if(confirmRemove){confirmRemove=false;continue;}return DetailBack;}
         if(pressed&SCE_CTRL_LTRIGGER){tab=(tab+GameDetails::TabCount-1)%GameDetails::TabCount;confirmRemove=false;}
         if(pressed&SCE_CTRL_RTRIGGER){tab=(tab+1)%GameDetails::TabCount;confirmRemove=false;}
@@ -2685,6 +2872,7 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
         if(pressed&SCE_CTRL_CROSS){
             loaderUiSounds().play(UiSound::Press);
             if(selected==favoriteIndex){favorite=toggleFavorite(name);confirmRemove=false;}
+            else if(selected==rateIndex){if(!ratePending)rateMode=true;confirmRemove=false;}
             else if(buttons[selected].action==DetailPlay&&tooLarge){sizeWarning=true;tab=GameDetails::Storage;}
             else if(buttons[selected].action==DetailRemove&&!confirmRemove){confirmRemove=true;tab=GameDetails::Storage;}
             else return buttons[selected].action;
@@ -2693,6 +2881,13 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
             if(state==LoaderAsyncTask<DetailsTaskResult>::Ready){media=publishDetailsMedia(result);rebuildText();pending=false;refreshAt=now+15000000;}
             else if(state!=LoaderAsyncTask<DetailsTaskResult>::Pending){pending=false;refreshAt=now+30000000;}}
         if(requested&&!pending&&now>=refreshAt&&refreshAt){requested=false;request.cached=media;}
+        if(ratePending&&rateTask.settled()){PlaceRatingReply reply;std::string error;
+            const auto state=rateTask.poll(reply,error);ratePending=false;
+            if(state==LoaderAsyncTask<PlaceRatingReply>::Ready){
+                media.ratingKnown=reply.known;media.ratingTenths=reply.tenths;media.ratingCount=reply.count;
+                rateLabel="Rated "+std::to_string(reply.mine?reply.mine:int(rateStars))+"/5";
+            }else rateLabel="Try again";
+        }
 #ifdef __vita__
         if(!loaderMenuRedraw(redraw,pad,touches))continue;
 #endif
@@ -2735,6 +2930,7 @@ GameDetailAction showGameDetails(Sampler& sampler,const RuntimeSettings& setting
             uiText(864,332,enabled?"On":"Off",enabled?Design::focus:Design::ink,20,54,true);
         }
         buttons[favoriteIndex].label=favorite?"Saved":"Favorite";
+        if(canRate)buttons[rateIndex].label=rateMode?"< "+std::to_string(rateStars)+"/5 >":ratePending?"Sending...":rateLabel.empty()?"Rate":rateLabel;
         if(removable)buttons.back().label=confirmRemove?"Remove?":"Remove";
         for(size_t i=0;i<buttons.size();++i){const auto r=Design::Rect{12+float(i)*(width+gap),384,width,56};const bool focus=i==selected;
             uiButtonRect(r,focus);
@@ -2856,12 +3052,16 @@ std::string chooseYear(Sampler& sampler,const RuntimeSettings& settings,LoaderPa
         for(size_t i=0;i<years.size();++i){const auto b=box(i);
             uiRoundRect(b.x,b.y,b.w,b.h,6,i==selected?kUiPanelSelected:kUiPanel);
             if(i==selected)uiFocusFrame(b,kUiBlue,6);
-            uiText(b.x+14,b.y+22,YearFilter::label(years[i]),kUiText,28,b.w-28,i==selected);
+            // "Unknown year" did not fit a cell at 28 px and was ellipsized.
+            const std::string yearLabel=YearFilter::label(years[i]);
+            const bool longLabel=yearLabel.size()>9;
+            uiText(b.x+14,b.y+(longLabel?24:22),yearLabel,kUiText,longLabel?24:28,b.w-28,i==selected);
         }
         hints.draw(Design::margin,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,"Choose"},{RBX::SDLK_GAMEPAD_BUTTONB,"Back"}});
         vglSwapBuffers(GL_FALSE);
     }
 }
+#include "LoaderGameRequestsView.inl"
 
 #include "LoaderGameCardsView.inl"
 #include "LoaderLibraryView.inl"
@@ -2870,6 +3070,7 @@ std::string chooseYear(Sampler& sampler,const RuntimeSettings& settings,LoaderPa
 #include "LoaderProgressView.inl"
 #include "LoaderSettingsView.inl"
 #include "LoaderBadgesView.inl"
+#include "LoaderPassesView.inl"
 #include "LoaderPlaceDataView.inl"
 #include "LoaderPlaceFixesView.inl"
 #include "LoaderLoadingRecoveryView.inl"
@@ -2917,7 +3118,9 @@ OperationUI::Action showOperationFeedback(Sampler& sampler, RuntimeSettings& set
         const bool confirm=(pad.buttons&SCE_CTRL_CROSS)!=0 || touchAction;
         const bool cancel=(pad.buttons&SCE_CTRL_CIRCLE)!=0;
         const auto oldFocus=dialog.focus;
-        const OperationUI::Action action=dialog.step(pad.buttons==0&&!wasTouch,
+        // Release of the accepting controls only: stick drift maps to D-pad
+        // bits and must not keep the dialog from ever arming.
+        const OperationUI::Action action=dialog.step((pad.buttons&(SCE_CTRL_CROSS|SCE_CTRL_CIRCLE))==0&&!wasTouch,
             horizontal,confirm,cancel);
         loaderUiSounds().outcome(false,dialog.focus!=oldFocus,action!=OperationUI::NoAction,sceKernelGetSystemTimeWide());
         if (action!=OperationUI::NoAction) return action;
@@ -2930,10 +3133,12 @@ OperationUI::Action showOperationFeedback(Sampler& sampler, RuntimeSettings& set
 inline OperationUI::Message classifyOperationFeedback(const std::string& status,
                                                             size_t retainedBytes)
 {
-    const OperationUI::Message message=OperationUI::describe(status,retainedBytes);
+    OperationUI::Message message=OperationUI::describe(status,retainedBytes);
+    if(!message.success||message.kind==OperationUI::InstalledWarning)
+        message.code=ErrorCodes::format(OperationUI::category(message.kind),status);
     const unsigned retained=static_cast<unsigned>(std::min<size_t>(retainedBytes,0xffffffffu));
-    std::fprintf(stderr,"Vita Operation feedback kind %d retained %u status %.*s\n",
-        int(message.kind),retained,512,status.c_str());
+    std::fprintf(stderr,"Vita Operation feedback kind %d code %s retained %u status %.*s\n",
+        int(message.kind),message.code.c_str(),retained,512,status.c_str());
     return message;
 }
 
@@ -2953,8 +3158,13 @@ bool runDownloadWithProgress(const RuntimeSettings& settings, LoaderPage page,
         finished.store(true, std::memory_order_release);
     });
 
+    // The worker borrows this frame's locals and std::thread terminates the
+    // whole app if it is destroyed while joinable. A failed progress frame
+    // (for example bad_alloc while a large place streams in) must therefore
+    // never unwind past the join below; it only skips drawing that frame.
     while (!finished.load(std::memory_order_acquire))
     {
+      try {
         drawLoaderStatusScreen(model.eyebrow, model.title, model.detail, false);
         const size_t bytes = catalogRetainedDownloadBytes(item);
         if (item.size)
@@ -2977,6 +3187,7 @@ bool runDownloadWithProgress(const RuntimeSettings& settings, LoaderPage page,
             uiText(80,416,progress,Design::muted,Design::caption,800);
         }
         vglSwapBuffers(GL_FALSE);
+      } catch (...) {}
         sceKernelDelayThread(50000);
     }
     worker.join();
@@ -3042,6 +3253,7 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
     bool catalogLoaded = false;
     LoaderAsyncTask<CatalogReply> catalogTask;
     bool catalogQueued = false, catalogPending = false, catalogForceRefresh = false;
+    bool catalogCacheFirst = false, catalogRequestCacheOnly = false;
     uint64_t catalogueRefreshAt=0;
     LoaderPage page = PageHome;
     queuedLoaderPage()=PageCount;
@@ -3058,6 +3270,8 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
     DiscoverArtwork discoverArtwork;
     CatalogBadgeSnapshot<CatalogInstallState> catalogBadges;
     bool homeDirty = false;
+    std::string myPlacesSeen = myPlacesSignature();
+    uint64_t myPlacesCheckAt = 0;
     const auto reloadLocal = [&]() { local=places();libraryYears.request(local); };
     const auto refreshHome = [&]() {
         home = Home::build(local, recents, favorites);
@@ -3111,17 +3325,81 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
     Design::StickNavigation menuStick;
     Design::StickNavigation pageStick;
     uint64_t nextPageRepeat=0;
+    // 1.3 on-screen drag: a vertical swipe pages My games / Discover like the
+    // right stick, and a card tap there acts on release, so a swipe that
+    // starts on a card never opens it (hardware: swipes did nothing before).
+    float swipeStartX=0,swipeStartY=0,swipeLastX=0,swipeLastY=0;bool swipeTracking=false;
+    bool deferredActivate=false;unsigned deferredPressed=0;
 #ifdef __vita__
     LoaderRenderCadence renderCadence(100000);
+    LoaderFrameStats frameStats;
 #endif
     LoaderInputBoundary inputBoundary;
     SceTouchPanelInfo panel = {};
     sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &panel);
 
+#ifdef __vita__
+    const uint64_t loaderStartedAt=sceKernelGetSystemTimeWide();
+    bool logUploadStarted=false,updatePrompted=false;
+    uint64_t nextUpdateCheck=loaderStartedAt+6000000;
+    uint64_t nextStatusCheck=loaderStartedAt+3000000; // 1.3.1 maintenance banner
+    // v1.2.1: report and clean up an in-app update install (once per launch).
+    static bool autoInstallChecked=false;
+    if(!autoInstallChecked){autoInstallChecked=true;try{const auto notice=VitaAutoInstall::startup();if(!notice.empty())message=notice;}catch(...){}}
+#endif
     for (;;)
     {
         VitaAccount::connector().tick();
         settings.accountUsername=VitaAccount::connector().connected()?VitaAccount::connector().username():std::string();
+#ifdef __vita__
+        // v1.2: send the previous session's logs in the background, once the
+        // account had a moment to reconnect (signed in after 4 s, guest after 15 s).
+        if(!logUploadStarted&&settings.logCollection){
+            const uint64_t waited=sceKernelGetSystemTimeWide()-loaderStartedAt;
+            std::string service,bearer;
+            const bool session=waited>=4000000&&VitaAccount::connector().communitySession(service,bearer);
+            if(session||waited>=15000000){
+                logUploadStarted=true;
+                if(!session){bearer.clear();try{service=VitaAccount::origin();}catch(...){service.clear();}}
+                VitaLogUpload::start(service,bearer,settings.accountUsername,recents.empty()?std::string():recents.front());
+                // v1.2: share the last session's new shader programs (signed in only).
+                if(session)VitaPrebake::upload(service,bearer);
+            }
+        }
+        if(logUploadStarted&&settings.logCollection&&VitaLogUpload::retryDue(sceKernelGetSystemTimeWide())){
+            std::string service,bearer;
+            if(!VitaAccount::connector().communitySession(service,bearer)){bearer.clear();try{service=VitaAccount::origin();}catch(...){service.clear();}}
+            VitaLogUpload::start(service,bearer,settings.accountUsername,recents.empty()?std::string():recents.front());
+        }
+        // v1.2: app update check (public manifest) 6 s after start, then every
+        // 30 min. 1.2.1: a failed check (often cancelled while the catalogue
+        // loads) retries every minute until one succeeds.
+        if(sceKernelGetSystemTimeWide()>=nextUpdateCheck&&!VitaUpdate::checking()){
+            std::string updateService;try{updateService=VitaAccount::origin();}catch(...){updateService.clear();}
+            // Hardware test: the first automatic check came a minute late when
+            // the service address was not ready yet; retry that case after 5 s.
+            if(updateService.compare(0,8,"https://")!=0)nextUpdateCheck=sceKernelGetSystemTimeWide()+5000000ull;
+            else{
+                nextUpdateCheck=sceKernelGetSystemTimeWide()+(VitaUpdate::checkedOk()?1800000000ull:60000000ull);
+                try{VitaUpdate::check(updateService);}catch(...){}
+            }
+        }
+        // 1.3.1 b73: the Bloxicon Updater bubble is removed once it is no longer needed.
+        try{VitaAutoInstall::removeHelperWhenIdle(loaderStartedAt);}catch(...){}
+        // 1.3.1: server status for the maintenance banner: every 60 s, every
+        // 15 s while the server is restarting or unreachable.
+        if(sceKernelGetSystemTimeWide()>=nextStatusCheck&&!VitaUpdate::ServerStatus::busy()){
+            std::string statusService;try{statusService=VitaAccount::origin();}catch(...){statusService.clear();}
+            nextStatusCheck=sceKernelGetSystemTimeWide()+(VitaUpdate::ServerStatus::attention()?15000000ull:60000000ull);
+            try{VitaUpdate::ServerStatus::poll(statusService);}catch(...){}
+        }
+        // 1.2.1: with in-app install, a pending update opens its dialog on
+        // Home once per launch (it downloads and installs by itself);
+        // without it, once per published build as before.
+        if(page==PageHome&&!updatePrompted&&(VitaUpdate::shouldPrompt()||(VitaUpdate::newer()&&VitaAutoInstall::available()))){
+            updatePrompted=true;showUpdateDialog(sampler,settings,page);inputBoundary.waitForRelease();previous=~0u;wasTouch=true;continue;
+        }
+#endif
         if(!pendingCommunitySearch().empty()){
             catalogQuery=pendingCommunitySearch();pendingCommunitySearch().clear();page=PageCatalog;
             catalogCategory=CatalogAll;catalogYear.clear();catalog=filterCatalogView(catalogAll,catalogQuery,catalogCategory,catalogYear);
@@ -3141,6 +3419,22 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             continue;
         }
         if (homeDirty) refreshHome();
+        if ((page == PageHome || page == PagePlay) && sceKernelGetSystemTimeWide() >= myPlacesCheckAt)
+        {
+            // v1.2: files copied into my-places appear without a manual rescan.
+            myPlacesCheckAt = sceKernelGetSystemTimeWide() + 3000000;
+            std::string signature = myPlacesSignature();
+            if (signature != myPlacesSeen)
+            {
+                myPlacesSeen.swap(signature);
+                reloadLocal(); library.rebuild(local, recents, favorites); libraryArtwork.invalidate();
+                if (library.localIndex() != Home::noPlace) selected[PagePlay] = library.localIndex();
+                refreshHome();
+#ifdef __vita__
+                renderCadence.reset();
+#endif
+            }
+        }
         if(libraryYears.busy() && libraryYears.poll(library.years,sceKernelGetSystemTimeWide(),scheduleCatalogTask,
             [](const std::string& path,std::string& year){
                 InstalledPlaceMetadata metadata;
@@ -3163,13 +3457,17 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                 std::fprintf(stderr, "Vita Catalog leave pending %d\n", int(catalogPending));
             catalogTask.cancel();
             catalogPending = catalogQueued = false;
-            if (catalogLoaded)
+            // 1.3.2: keep the list (and the focused card) while another tab is
+            // open. Players' logs showed Discover re-downloading and showing
+            // "Preparing available games..." on every visit, often several
+            // times a session. A stale list refreshes in the background.
+            if (catalogLoaded && catalogAll.empty())
             {
                 catalog = {};
                 selected[PageCatalog] = 0;
                 catalogBadges.invalidate();
+                catalogLoaded = false;
             }
-            catalogLoaded = false;
         }
         if (page == PageCatalog && !catalogLoaded)
         {
@@ -3178,11 +3476,14 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             catalogLoaded = true;
             catalogQueued = true;
             catalogForceRefresh = false;
+            // The saved list on the memory card first (milliseconds), then
+            // the server's list replaces it when it arrives.
+            catalogCacheFirst = true;
             message = "Preparing available games...";
         }
 
         if(page==PageCatalog&&catalogLoaded&&!catalogPending&&!catalogQueued&&catalogueRefreshAt&&sceKernelGetSystemTimeWide()>=catalogueRefreshAt){
-            catalogQueued=true;catalogForceRefresh=false;catalogueRefreshAt=sceKernelGetSystemTimeWide()+15000000;
+            catalogQueued=true;catalogForceRefresh=false;catalogueRefreshAt=sceKernelGetSystemTimeWide()+120000000;
         }
         const size_t focusBefore=page==PageHome?homeFocus.slot:page==PagePlay?library.position:selected[page];
         const size_t shelfBefore=homeFocus.shelfPage;
@@ -3208,7 +3509,7 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             const int old=pageStick.dy;pageStick.sample(pad.rx,pad.ry);
             const uint64_t time=sceKernelGetSystemTimeWide();
             if(pageStick.dy && (pageStick.dy!=old || time>=nextPageRepeat)){
-                nextPageRepeat=time+(pageStick.dy!=old?280000:90000);
+                nextPageRepeat=time+(pageStick.dy!=old?240000:70000);
                 if(page==PagePlay){library.position=loaderPagedPosition(library.position,library.indices.size(),Design::pageSize,pageStick.dy);library.remember(local);selected[page]=library.localIndex();}
                 else selected[page]=loaderPagedPosition(selected[page],catalog.size(),catalogPageSize,pageStick.dy);
             }
@@ -3224,7 +3525,7 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
         if (nav && (newDirection || now >= nextRepeat))
         {
             pressed |= nav;
-            nextRepeat = now + (newDirection ? 330000 : 105000);
+            nextRepeat = now + (newDirection ? 260000 : 70000);
         }
         if (!nav)
             nextRepeat = 0;
@@ -3252,7 +3553,10 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             page = PageHome;
         if (page != pageBeforeNavigation)
         {
-            if (page == PageCatalog)
+            // A kept list shows at once; it refreshes in the background only
+            // when stale. A first visit is queued (cache first) below.
+            if (page == PageCatalog && catalogLoaded && !catalogPending &&
+                (catalogAll.empty() || !catalogueRefreshAt || sceKernelGetSystemTimeWide() >= catalogueRefreshAt))
             {
                 catalogQueued = true;
                 catalogForceRefresh = false;
@@ -3283,6 +3587,17 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
 
         for (const SceTouchData& sample: touches)
         {
+            const bool swipePaged = page == PagePlay || page == PageCatalog;
+            const bool activateBeforeTouch = activate;
+            const unsigned pressedBeforeTouch = pressed;
+            const LoaderPage pageBeforeTouch = page;
+            if (sample.reportNum)
+            {
+                const float sx = (sample.report[0].x - panel.minAaX) * 960.f / std::max(1, int(panel.maxAaX - panel.minAaX));
+                const float sy = (sample.report[0].y - panel.minAaY) * 544.f / std::max(1, int(panel.maxAaY - panel.minAaY));
+                if (!wasTouch) { swipeStartX = swipeLastX = sx; swipeStartY = swipeLastY = sy; swipeTracking = swipePaged && sy < Design::tabsTop; }
+                else { swipeLastX = sx; swipeLastY = sy; }
+            }
             if (sample.reportNum && !wasTouch)
             {
                 const float x = (sample.report[0].x - panel.minAaX) * 960.f /
@@ -3300,6 +3615,12 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                         pressed = 0;
                         nextRepeat = 0;
                     }
+                }
+                else if (updateChipVisible() && updateChipRect(page).contains(x, y))
+                {
+                    showUpdateDialog(sampler, settings, page);
+                    consumeModalInput(); activate = false; pressed = 0; wasTouch = true;
+                    break;
                 }
                 else if (const unsigned touchMask = loaderControlMask(hints.hit(x, y)))
                 {
@@ -3395,7 +3716,13 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                     activate = false;
                     message = std::string("Discover category: ") + catalogFilterLabel(catalogCategory);
                 }
-                else if (page == PageCatalog && catalogYearFilterRect().contains(x, y))
+                else if (page == PageCatalog && catalogRequestsRect().contains(x, y))
+                {
+                    showGameRequests(sampler,settings,page);
+                    consumeModalInput();
+                    activate = false;
+                }
+                else if (page == PageCatalog && discoverYearFilterRect().contains(x, y))
                 {
                     catalogYear=chooseYear(sampler,settings,page,catalogYear);
                     consumeModalInput();
@@ -3412,8 +3739,16 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                     const size_t count = page == PagePlay ? local.size() : catalog.size();
                     if (candidate < count)
                     {
-                        activate = true;
+                        // The Install / Update button on a card installs
+                        // directly (same as Square); the rest opens Details.
+                        CatalogInstallState state = CatalogNotInstalled;
+                        catalogBadges.lookup(candidate, state);
+                        const bool action = state == CatalogNotInstalled || state == CatalogUpdateAvailable;
                         selected[page] = candidate;
+                        if (action && gameCardBadgeRect(row, discoverBadge(state)).contains(x, y))
+                            pressed |= SCE_CTRL_SQUARE;
+                        else
+                            activate = true;
                     }
                 }
                 else if(page==PageAvatar && x>=12 && x<628 && y>=112 && y<440 && int(y-112)%112<104)
@@ -3436,13 +3771,48 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                         const int candidate = paged>=0?paged:SettingsUI::hit(x, y, selected[page]);
                         if (candidate >= 0)
                         {
-                            // Tapping the value half is a one-touch edit/toggle;
-                            // tapping the label half only moves focus.
-                            activate = paged<0&&(size_t(candidate) == selected[page] || x >= 690.f);
+                            // Tapping the value control is a one-touch edit/toggle;
+                            // stepper arrows step down / up; tapping the label
+                            // half only moves focus (a second tap activates).
+                            const auto row=SettingsUI::rowRect(size_t(candidate),selected[page]);
+                            const auto kind=SettingsUI::valueKind(SettingsUI::rows()[size_t(candidate)].field,!playerNameEditable(settings));
+                            const bool onLeft=kind==SettingsUI::ValueStepper&&paged<0&&SettingsUI::stepperArrowRect(row,false).contains(x,y);
+                            const bool onRight=kind==SettingsUI::ValueStepper&&paged<0&&(SettingsUI::stepperArrowRect(row,true).contains(x,y)||
+                                (x>=row.x+row.w-12-SettingsUI::stepperWidth&&!onLeft));
+                            const bool again=size_t(candidate)==selected[page];
                             selected[page] = size_t(candidate);
+                            if(onLeft){pressed|=SCE_CTRL_LEFT;activate=false;}
+                            else if(onRight){pressed|=SCE_CTRL_RIGHT;activate=false;}
+                            else activate = paged<0&&(again || x >= 690.f);
                         }
                     }
                 }
+            }
+            if (sample.reportNum && !wasTouch && swipePaged && page == pageBeforeTouch && swipeTracking)
+            {
+                // Card taps act on release (below) so a swipe can start on a card.
+                deferredActivate = activate && !activateBeforeTouch;
+                deferredPressed = pressed & ~pressedBeforeTouch & SCE_CTRL_SQUARE;
+                if (deferredActivate) activate = false;
+                pressed &= ~deferredPressed;
+            }
+            if (!sample.reportNum && wasTouch && swipeTracking)
+            {
+                swipeTracking = false;
+                const float dx = swipeLastX - swipeStartX, dy = swipeLastY - swipeStartY;
+                if (std::fabs(dy) >= 60.f && std::fabs(dy) > 1.3f * std::fabs(dx) && page == pageBeforeTouch && swipePaged)
+                {
+                    const int direction = dy < 0 ? 1 : -1; // finger up = next page
+                    if (page == PagePlay) { library.position = loaderPagedPosition(library.position, library.indices.size(), Design::pageSize, direction); library.remember(local); selected[page] = library.localIndex(); }
+                    else selected[page] = loaderPagedPosition(selected[page], catalog.size(), catalogPageSize, direction);
+                    loaderUiSounds().play(UiSound::Move);
+                }
+                else if (dx * dx + dy * dy < 24.f * 24.f)
+                {
+                    activate = activate || deferredActivate;
+                    pressed |= deferredPressed;
+                }
+                deferredActivate = false; deferredPressed = 0;
             }
             wasTouch = sample.reportNum != 0;
         }
@@ -3528,7 +3898,10 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                 message=libraryYears.busy()?"Reading saved game years...":std::string();
                 library.rebuild(local,recents,favorites);libraryArtwork.retarget();
             } else {
-                catalogCategory=(catalogCategory+1)%CatalogCategoryCount;
+                if(catalogCategory+1==CatalogCategoryCount){
+                    showGameRequests(sampler,settings,page);
+                    catalogCategory=CatalogAll;
+                } else ++catalogCategory;
                 catalog=filterCatalogView(catalogAll,catalogQuery,catalogCategory,catalogYear);
                 selected[page]=0;catalogBadges.invalidate();discoverArtwork.invalidate();
                 message=catalogFilterLabel(catalogCategory);
@@ -3633,8 +4006,8 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                     if (!input || input.tellg() <= 0)
                         message = "Cannot read this file. Choose another game.";
                     else if ((action == DetailPlay || action == DetailHost) &&
-                             static_cast<unsigned long long>(input.tellg()) > kVitaLocalPlaceLimitBytes)
-                        message = "This place is too big for Vita local play (30 MiB). Try Join Others on a server.";
+                             static_cast<unsigned long long>(input.tellg()) > VitaPlaceLimits::localPlayBytes())
+                        message = "This place is too big for Vita local play ("+std::to_string(VitaPlaceLimits::localPlayMiB())+" MiB). Try Join Others on a server.";
                     else
                     {
                         if (action == DetailHost) chooseServerName(settings);
@@ -3865,18 +4238,43 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                 {
                     if (activate) { loaderUiSounds().play(UiSound::Press);showBadgeCollection(sampler, settings); consumeModalInput(); }
                 }
+                else if (field == SettingsUI::PassManager)
+                {
+                    if (activate) { loaderUiSounds().play(UiSound::Press);showPassManager(sampler, settings); consumeModalInput(); }
+                }
                 else if (field == SettingsUI::PlaceDataManager)
                 {
                     if (activate) { showPlaceDataManager(sampler, settings, local); reloadLocal();library.rebuild(local,recents,favorites);homeDirty=true;homeArtwork.invalidate(); libraryArtwork.invalidate(); consumeModalInput(); }
                 }
                 else if(field==SettingsUI::ContentPacks){if(activate){showContentPacks(sampler,settings);consumeModalInput();}}
+                else if(field==SettingsUI::AppUpdate){
+                    if(activate){
+                        if(VitaUpdate::newer()){showUpdateDialog(sampler,settings,page);consumeModalInput();}
+                        else{try{VitaUpdate::check(VitaAccount::origin());}catch(...){}message="Checking for updates... Bloxicon "+std::string(VitaUpdate::version)+" (build "+std::to_string(VitaUpdate::build)+")";}
+                    }
+                }
                 else if (field == SettingsUI::PlaceFixes)
                 {
                     if (activate) { showPlaceFixes(sampler, settings); consumeModalInput(); }
                 }
+                else if (activate && (field == SettingsUI::BindQuickChat || field == SettingsUI::BindShiftLock ||
+                                      field == SettingsUI::BindPlayers || field == SettingsUI::BindEmotes))
+                {
+                    if (showBindingCapture(sampler, settings, field))
+                    {
+                        if (saveSettings(settings)) message = std::string(SettingsUI::rows()[field].label) + ": " + SettingsUI::value(settings, field);
+                        else { settings = settingsBeforeChange; message = "Could not save settings."; }
+                    }
+                    consumeModalInput();previous=~0u;
+                }
                 else if (SettingsUI::adjust(settings, field,
                     (pressed & SCE_CTRL_LEFT) ? -1 : 1))
                 {
+                    if(field==SettingsUI::LogCollection){
+                        VitaLogUpload::enabled().store(settings.logCollection);
+                        // Off drops anything not sent yet; nothing is uploaded later.
+                        if(!settings.logCollection)VitaLogUpload::remember(VitaLogUpload::signature());
+                    }
                     if(saveSettings(settings)){previous=~0u;message=std::string(SettingsUI::rows()[field].label)+": "+SettingsUI::value(settings,field)+" / "+SettingsUI::applyTiming(field);configureLoaderMusic(settings,true);loaderUiSounds().configure(settings);loaderUiSounds().play(UiSound::Press);}
                     else{settings=settingsBeforeChange;message="Could not save settings.";}
                 }
@@ -3905,41 +4303,71 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
 #endif
         Design::theme(settings.darkMode,settings.acceptCircle,settings.bloxiconMode);
         configureLoaderMusic(settings,true);
+        frameStats.begin();
         loaderFrame();
         std::string pageContext = page == PageHome ? std::to_string(local.size()) + " games installed on your Vita" :
             page == PagePlay ? std::to_string(library.indices.size()) + " games / Right stick: pages" :
             page == PageCatalog ? std::to_string(catalog.size()) + " games / " +
                 (catalogQuery.empty() ? std::string("Right stick: pages / Search to find a game") : "Search: " + catalogQuery) :
             std::string();
-        drawChrome(page, settings, message.empty() ? pageContext : message);
+#ifdef __vita__
+        traceLoaderPhase("loader chrome");
+#endif
+#ifdef __vita__
+        const std::string maintenance=VitaUpdate::ServerStatus::banner();
+#else
+        const std::string maintenance;
+#endif
+        drawChrome(page, settings, message.empty() ? (maintenance.empty() ? pageContext : maintenance) : message);
+#ifdef __vita__
+        // Finer labels: player logs showed 15-28 s "loader render" stalls on
+        // early loader frames with no way to tell which part was busy.
+        traceLoaderPhase(page == PageHome ? "loader page home" : page == PagePlay ? "loader page games" :
+            page == PageCatalog ? "loader page discover" : page == PageAvatar ? "loader page avatar" : "loader page settings");
+#endif
 
         if (page == PageCatalog && catalogPending)
         {
             CatalogReply reply;
             std::string error;
             const auto state = catalogTask.poll(reply, error);
-            if (state == LoaderAsyncTask<CatalogReply>::Ready)
+            const bool savedOnly = catalogRequestCacheOnly;
+            if (state == LoaderAsyncTask<CatalogReply>::Ready && reply.items.empty() && !catalogAll.empty())
+            {
+                // A failed refresh returns no items: keep the list on screen.
+                catalogPending = false;
+                catalogueRefreshAt = sceKernelGetSystemTimeWide() + 30000000;
+                if (!savedOnly) message = "Showing the saved list. The server didn't answer; retrying shortly.";
+                std::fprintf(stderr, "Vita Catalog async kept %u items (refresh empty)\n", unsigned(catalog.size()));
+            }
+            else if (state == LoaderAsyncTask<CatalogReply>::Ready)
             {
                 auto filtered = filterCatalogView(reply.items, catalogQuery, catalogCategory, catalogYear);
                 const size_t focus = catalogSelectionForReply(catalog, selected[PageCatalog], filtered);
                 catalogPending = false;
-                catalogueRefreshAt = sceKernelGetSystemTimeWide() + 15000000;
+                catalogueRefreshAt = sceKernelGetSystemTimeWide() + 120000000;
                 catalogAll = std::move(reply.items);
                 catalog = std::move(filtered);
                 selected[PageCatalog] = focus;
                 catalogBadges.invalidate();
-                message = reply.status;
-                std::fprintf(stderr, "Vita Catalog async complete items %u\n", unsigned(catalog.size()));
+                message = savedOnly ? std::string() : reply.status;
+                std::fprintf(stderr, "Vita Catalog async complete items %u saved %d\n", unsigned(catalog.size()), int(savedOnly));
+                // The saved list is on screen: fetch the server's list now.
+                if (savedOnly) { catalogQueued = true; catalogForceRefresh = false; }
             }
             else if (state == LoaderAsyncTask<CatalogReply>::Failed || state == LoaderAsyncTask<CatalogReply>::Cancelled)
             {
                 catalogPending = false;
-                catalogAll = {};
-                catalog = {};
-                selected[PageCatalog] = 0;
-                catalogBadges.invalidate();
-                catalogueRefreshAt = sceKernelGetSystemTimeWide() + 5000000;
-                message = "Discover unavailable. Installed games are in My Games.";
+                catalogueRefreshAt = sceKernelGetSystemTimeWide() + (catalogAll.empty() ? 5000000 : 30000000);
+                if (savedOnly) { catalogQueued = true; catalogForceRefresh = false; }
+                else if (catalogAll.empty())
+                {
+                    catalog = {};
+                    selected[PageCatalog] = 0;
+                    catalogBadges.invalidate();
+                    message = "Discover can't reach the server right now (it may be updating). Installed games still work.";
+                }
+                else message = "Showing the saved list. The server didn't answer; retrying shortly.";
             }
         }
 
@@ -3973,8 +4401,9 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
                 const bool active = category == catalogCategory;
                 drawBrowseFilter(chip, catalogFilterLabel(category), active);
             }
+            drawBrowseFilter(catalogRequestsRect(), "Requests", false);
             const std::string yearLabel = YearFilter::label(catalogYear);
-            drawBrowseFilter(catalogYearFilterRect(), yearLabel.c_str(), !catalogYear.empty());
+            drawBrowseFilter(discoverYearFilterRect(), yearLabel.c_str(), !catalogYear.empty());
             const size_t base = catalog.empty() ? 0 : (selected[page] / catalogPageSize) * catalogPageSize;
             catalogBadges.refresh(catalog.size(), base, now, [&](size_t index) {
                 return catalogInstallState(catalog[index]);
@@ -3985,10 +4414,17 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             {
                 uiRoundRect(24,144,912,184,10,kUiPanel);
                 const bool filtered = !catalogQuery.empty() || catalogCategory != CatalogAll || !catalogYear.empty();
-                uiText(48, 177, filtered ? "No games match these filters" :
+                const bool onlyCategory = filtered && catalogQuery.empty() && catalogYear.empty();
+                uiText(48, 177, onlyCategory && catalogCategory == CatalogOriginals ? "No Vita originals yet" :
+                    onlyCategory && catalogCategory == CatalogNewUploads ? "No community uploads yet" :
+                    filtered ? "No games match these filters" :
                     (catalogPending ? "Looking for games..." : "No games available right now"),
                     kUiText, 22, 840, true);
-                uiText(48, 218, filtered ? "Choose Discover or clear your filters." :
+                uiText(48, 218, onlyCategory && catalogCategory == CatalogOriginals ?
+                    "Games made for the Vita appear here when creators mark them on the website." :
+                    onlyCategory && catalogCategory == CatalogNewUploads ?
+                    "New uploads from the website appear here, newest first." :
+                    filtered ? "Choose All games or clear your filters." :
                     "Installed games work offline. Press Triangle to refresh.",
                     kUiMuted, 18, 840);
             }
@@ -4047,17 +4483,27 @@ std::string chooseModern(Sampler& sampler, RuntimeSettings& settings, std::strin
             drawSettings(settings, selected[page], hints);
         }
 
+#ifdef __vita__
+        traceLoaderPhase("loader swap");
+#endif
         vglSwapBuffers(GL_FALSE);
+        frameStats.end(unsigned(page));
+#ifdef __vita__
+        traceLoaderPhase("loader input");
+#endif
         if (page == PageCatalog && catalogQueued)
         {
             // Publish the loading screen before scheduling any HTTP work.
             const bool force = catalogForceRefresh;
-            catalogPending = catalogTask.start(scheduleCatalogTask, [force](const std::atomic<bool>& cancelled) {
-                return requestCatalog(force, cancelled);
+            const bool savedOnly = catalogCacheFirst && !force;
+            catalogCacheFirst = false;
+            catalogPending = catalogTask.start(scheduleCatalogTask, [force, savedOnly](const std::atomic<bool>& cancelled) {
+                return requestCatalog(force, cancelled, savedOnly);
             });
+            catalogRequestCacheOnly = catalogPending && savedOnly;
             if (!catalogPending) catalogueRefreshAt = sceKernelGetSystemTimeWide() + 1000000;
             catalogQueued = false;
-            std::fprintf(stderr, "Vita Catalog async begin force %d\n", int(force));
+            std::fprintf(stderr, "Vita Catalog async begin force %d saved %d\n", int(force), int(savedOnly));
         }
         // swap already waits for display pacing. A second fixed delay makes
         // expensive frames miss the next refresh and delays input feedback.

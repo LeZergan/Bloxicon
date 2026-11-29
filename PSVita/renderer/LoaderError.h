@@ -9,10 +9,68 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include "LoaderErrorCodes.h"
 
 namespace VitaBrowser { namespace ErrorUI {
 
-enum Kind { Generic, LevelTooBig, FileUnavailable, StorageUnavailable, ConnectionUnavailable, ContentUnavailable, ServerUnavailable, OfflineUnavailable, RuntimeMemoryUnavailable };
+enum Kind { Generic, LevelTooBig, FileUnavailable, StorageUnavailable, ConnectionUnavailable, ContentUnavailable, ServerUnavailable, OfflineUnavailable, RuntimeMemoryUnavailable,
+            ServerFull, ServersBusy, ServerNotResponding, ConnectionLost, ServerEndedGame, JoinRefused, WifiOff, CustomPlaceOnline, ServerCouldNotStart, UpdateRequired, SignInRequired,
+            ServerRestarting, AssetSyncFailed, PlaceWithdrawn, SourceRejected, HostStorageFull, RequestExpired, PreviousGameClosing };
+
+// Stable category numbers for "BX-ccc-hhhh" codes. Never renumber a kind:
+// players and support compare codes across releases.
+inline unsigned category(Kind kind)
+{
+    switch (kind) {
+    case Generic: return 100;
+    case LevelTooBig: return 101;
+    case FileUnavailable: return 102;
+    case StorageUnavailable: return 103;
+    case ContentUnavailable: return 104;
+    case RuntimeMemoryUnavailable: return 105;
+    case CustomPlaceOnline: return 106;
+    case UpdateRequired: return 107;
+    case AssetSyncFailed: return 108;
+    case PlaceWithdrawn: return 109;
+    case SourceRejected: return 110;
+    case ConnectionUnavailable: return 201;
+    case WifiOff: return 202;
+    case ConnectionLost: return 203;
+    case OfflineUnavailable: return 204;
+    case ServerUnavailable: return 301;
+    case ServerFull: return 302;
+    case ServersBusy: return 303;
+    case ServerNotResponding: return 304;
+    case ServerEndedGame: return 305;
+    case JoinRefused: return 306;
+    case ServerCouldNotStart: return 307;
+    case ServerRestarting: return 308;
+    case HostStorageFull: return 309;
+    case RequestExpired: return 310;
+    case PreviousGameClosing: return 311;
+    case SignInRequired: return 401;
+    }
+    return 100;
+}
+
+// Small header above the title so the category is obvious at a glance.
+inline const char* eyebrow(Kind kind)
+{
+    switch (kind) {
+    case ServerUnavailable: case ServerFull: case ServersBusy: case ServerNotResponding:
+    case ServerEndedGame: case JoinRefused: case ServerCouldNotStart: case ServerRestarting:
+    case HostStorageFull: case RequestExpired: case PreviousGameClosing: return "SERVER";
+    case PlaceWithdrawn: case SourceRejected: return "GAME UNAVAILABLE";
+    case ConnectionUnavailable: case ConnectionLost: case WifiOff: return "CONNECTION";
+    case CustomPlaceOnline: return "ONLINE PLAY";
+    case UpdateRequired: return "UPDATE";
+    case SignInRequired: return "ACCOUNT";
+    case StorageUnavailable: case AssetSyncFailed: return "STORAGE";
+    case OfflineUnavailable: return "NEARBY PLAY";
+    case RuntimeMemoryUnavailable: case LevelTooBig: return "MEMORY";
+    default: return "GAME UNAVAILABLE";
+    }
+}
 struct Message {
     Kind kind=Generic;
     const char* title="Unable to start game";
@@ -47,14 +105,92 @@ inline Message describe(const std::string& raw)
         return {FileUnavailable,"Unable to read game",
             "The game file is missing, empty or could not be read.",
             "Check the file on your memory card, or choose another game."};
-    if (has("http 401") || has("http 403") || has("http 404"))
+    if (has("http 401") || has("http 403") || has("http 404") || has("http error 401") ||
+        has("http error 403") || has("http error 404"))
         return {ContentUnavailable,"Content unavailable",
             "The requested content is unavailable or cannot be accessed.",
             "Return to your library and choose another game."};
-    if (has("scenetadhoc") || has("ad hoc") || has("offline connection"))
+    if (has("server is restarting") || has("server restarting") || has("restarting the server") || has("server restart"))
+        return {ServerRestarting,"Server restarting",
+            "The Bloxicon server is installing an update. Nothing is wrong with your Vita.",
+            "Your progress was saved. Wait about a minute, then join again."};
+    if (has("removed from online hosting"))
+        return {PlaceWithdrawn,"Game removed",
+            "This game was removed from online hosting by its uploader or the owner.",
+            "You can still play your installed copy solo."};
+    if (has("archive https source is required") || has("download original places from the bloxicon archive"))
+        return {SourceRejected,"Game source not accepted",
+            "The server only starts originals from the Bloxicon archive.",
+            "Install the game from Discover, then join again."};
+    if (has("place cache limit reached") || has("place cache byte limit"))
+        return {HostStorageFull,"Server storage full",
+            "The server has no room to prepare another game right now.",
+            "Join a game that is already running, or try again later."};
+    if (has("no pending request for this place"))
+        return {RequestExpired,"Request expired",
+            "The server had already dropped this game request.",
+            "Choose the game again to send a new request."};
+    if (has("previous game is closing"))
+        return {PreviousGameClosing,"Server finishing a game",
+            "The server is still closing the previous game.",
+            "Try again in a few seconds."};
+    if (has("verified server asset") || has("server asset failed") || has("server asset list"))
+        return {AssetSyncFailed,"Couldn't prepare game files",
+            "The game's files could not be saved to your memory card.",
+            "Check free space on the memory card, then try joining again."};
+    if (has("scenetadhoc") || has("ad hoc") || has("ad-hoc") || has("offline connection"))
         return {OfflineUnavailable,"Offline play unavailable",
             "Nearby Vita play could not be started.",
             "Enable Wi-Fi and use the same ad hoc channel on both Vitas."};
+    // Specific server and connection states first; the generic join text below
+    // only covers what none of these explain.
+    if (has("wi-fi is disconnected") || has("network is unreachable"))
+        return {WifiOff,"Wi-Fi is off",
+            "Your Vita is not connected to a Wi-Fi network.",
+            "Connect in Settings > Network, then refresh the server list."};
+    if (has("custom places can't be played"))
+        return {CustomPlaceOnline,"Custom place",
+            "Online servers only host games from the Bloxicon archive.",
+            "Host your own places on your PC, or play them offline."};
+    if (has("server is full") || has("host is full"))
+        return {ServerFull,"Server full",
+            "All 5 player slots on this server are taken.",
+            "A slot frees up when someone leaves. Try again in a few minutes."};
+    if (has("servers are in use") || has("server limit reached") || has("no room for new games") || has("no free game slot"))
+        return {ServersBusy,"Servers busy",
+            "All game servers are busy right now. This is normal at busy times.",
+            "Join a game that is already running, or try again in a few minutes."};
+    if (has("connection to the server was lost") || has("connection interrupted"))
+        return {ConnectionLost,"Connection lost",
+            "The connection dropped. If everyone dropped at once, the server is likely updating.",
+            "The server keeps your progress. Wait a moment, then join again."};
+    if (has("the server closed the game"))
+        return {ServerEndedGame,"Game ended",
+            "The server closed this game, usually for an update or because everyone left.",
+            "Your progress was saved. Refresh the server list and join again."};
+    if (has("rejected the connection"))
+        return {JoinRefused,"Join refused",
+            "The server did not accept this Vita.",
+            "Check that you are signed in and running the latest Bloxicon."};
+    if (has("update the vita client") || has("update bloxicon"))
+        return {UpdateRequired,"Update required",
+            "This server needs a newer Bloxicon version.",
+            "Install the latest Bloxicon update, then try again."};
+    if (has("unauthenticated") || has("sign in"))
+        return {SignInRequired,"Sign-in needed",
+            "Your Bloxicon account session has expired.",
+            "Open Account, sign in again, then rejoin."};
+    if (has("couldn't start this game") || has("couldn't download this game") ||
+        has("could not prepare this game") || has("did not create a game replicator") ||
+        has("did not create a local player"))
+        return {ServerCouldNotStart,"Server couldn't start the game",
+            "The server could not download or start this game.",
+            "Try again later, or choose another game."};
+    if (has("timed out") || has("stopped responding") || has("did not complete the connection") ||
+        has("could not reach the host") || has("no longer available") || has("disappeared"))
+        return {ServerNotResponding,"Server not responding",
+            "The server did not answer in time. It may be updating (about a minute).",
+            "Nothing is wrong with your Vita. Try again in a minute."};
     if (has("could not join") || has("server disconnected") ||
         has("server connection timed out") || has("connection to the server") ||
         has("selected server") || has("server did not") || has("server closed") ||

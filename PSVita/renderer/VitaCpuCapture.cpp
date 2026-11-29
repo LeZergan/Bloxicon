@@ -15,7 +15,10 @@
 #include <cstring>
 #include <cstdint>
 #include "util/VitaAtomicFile.h"
+#include "rbx/VitaJobMonitor.h"
 
+// Main.cpp publishes its frame-phase label here while a game scene runs.
+std::atomic<std::atomic<const char*>*> vitaCaptureFramePhase{nullptr};
 extern "C" SceUID __real_sceKernelCreateThread(const char*,SceKernelThreadEntry,int,SceSize,SceUInt,int,const SceKernelThreadOptParam*);
 extern "C" int __real_sceKernelDeleteThread(SceUID);
 namespace {
@@ -72,8 +75,82 @@ int worker(SceSize,void*){
     }
     capture.store(false);return 0;
 }
-struct StartCapture{
-    StartCapture(){
+// Phase sampler: about 1000 times a second, read every job-monitor slot
+// (job name + phase label; native Lua->engine calls publish their reflection
+// name as the phase) and count what each thread is doing. Reads use the
+// monitor's non-blocking copy protocol. Only exists during a capture.
+struct PhaseCount{uint32_t hash=0;const char* phase=nullptr;unsigned slot=0;unsigned count=0;char job[40]{};};
+constexpr unsigned phaseCapacity=512;
+PhaseCount phaseCounts[phaseCapacity];
+unsigned slotSamples[16]{};unsigned slotActive[16]{};unsigned phaseOverflow=0;
+int phaseSampler(SceSize,void*){
+    const uint64_t start=sceKernelGetSystemTimeWide();
+    unsigned rounds=0;
+    while(capture.load()&&sceKernelGetSystemTimeWide()-start<uint64_t(durationSeconds)*1000000){
+        RBX::VitaJobMonitorSlot* slots=RBX::vitaJobMonitorSlots();
+        for(unsigned s=0;s<16;++s){
+            if(!slots[s].thread.load(std::memory_order_relaxed))continue;
+            ++slotSamples[s];
+            RBX::VitaJobMonitorSnapshot snap;
+            if(!RBX::vitaReadJobMonitor(slots[s],snap))continue;
+            ++slotActive[s];
+            uint32_t hash=2166136261u;
+            for(unsigned c=0;c<63&&snap.name[c];++c)hash=(hash^uint8_t(snap.name[c]))*16777619u;
+            hash^=uint32_t(reinterpret_cast<uintptr_t>(snap.phase))*2654435761u;hash^=s*97u;
+            unsigned at=hash%phaseCapacity,probe=0;
+            for(;probe<phaseCapacity;++probe,at=(at+1)%phaseCapacity){
+                PhaseCount& row=phaseCounts[at];
+                if(!row.count){row.hash=hash;row.phase=snap.phase;row.slot=s;
+                    std::snprintf(row.job,sizeof(row.job),"%s",snap.name);row.count=1;break;}
+                if(row.hash==hash&&row.phase==snap.phase&&row.slot==s){++row.count;break;}
+            }
+            if(probe==phaseCapacity)++phaseOverflow;
+        }
+        // Slot 16: the render loop's own frame phase (lock wait, scene, pacing...).
+        if(std::atomic<const char*>* source=vitaCaptureFramePhase.load()){
+            const char* label=source->load(std::memory_order_relaxed);
+            if(label){
+                const uint32_t hash=uint32_t(reinterpret_cast<uintptr_t>(label))*2654435761u^16u*97u;
+                unsigned at=hash%phaseCapacity,probe=0;
+                for(;probe<phaseCapacity;++probe,at=(at+1)%phaseCapacity){
+                    PhaseCount& row=phaseCounts[at];
+                    if(!row.count){row.hash=hash;row.phase=label;row.slot=16;std::snprintf(row.job,sizeof(row.job),"frame");row.count=1;break;}
+                    if(row.hash==hash&&row.phase==label&&row.slot==16){++row.count;break;}
+                }
+                if(probe==phaseCapacity)++phaseOverflow;
+            }
+        }
+        ++rounds;
+        sceKernelDelayThread(1000);
+    }
+    char path[160],staging[176];
+    std::snprintf(path,sizeof(path),"ux0:/data/Bloxicon/system/cpu-phases-%s.json",requestId);
+    std::snprintf(staging,sizeof(staging),"%s.writing",path);
+    PhaseCount* sorted[phaseCapacity];unsigned used=0;
+    for(auto& row:phaseCounts)if(row.count)sorted[used++]=&row;
+    std::sort(sorted,sorted+used,[](const PhaseCount* a,const PhaseCount* b){return a->count>b->count;});
+    FILE* file=std::fopen(staging,"wb");
+    if(!file)return 0;
+    std::fprintf(file,"{\"request\":\"%s\",\"rounds\":%u,\"overflow\":%u,\"slots\":[",requestId,rounds,phaseOverflow);
+    bool first=true;
+    for(unsigned s=0;s<16;++s)if(slotSamples[s]){
+        std::fprintf(file,"%s{\"slot\":%u,\"thread\":%d,\"samples\":%u,\"active\":%u}",first?"":",",s,
+            RBX::vitaJobMonitorSlots()[s].thread.load(),slotSamples[s],slotActive[s]);first=false;}
+    std::fputs("],\"phases\":[",file);
+    for(unsigned i=0;i<std::min(used,160u);++i){
+        char job[40],phase[64];std::snprintf(job,sizeof(job),"%s",sorted[i]->job);
+        std::snprintf(phase,sizeof(phase),"%s",sorted[i]->phase?sorted[i]->phase:"?");
+        for(char* p:{job,phase})for(;*p;++p)if(*p=='"'||*p=='\\'||static_cast<unsigned char>(*p)<32)*p='_';
+        std::fprintf(file,"%s{\"slot\":%u,\"job\":\"%s\",\"phase\":\"%s\",\"n\":%u}",i?",":"",sorted[i]->slot,job,phase,sorted[i]->count);
+    }
+    std::fputs("]}\n",file);
+    if(std::fclose(file)==0)RBX::VitaAtomicFile::commit(path,staging);
+    return 0;
+}
+// Called from main() (not a static constructor: static init order is not
+// fixed, and file wrappers need their own globals first).
+void startCapture(){
+    {
         const char* path="ux0:/data/Bloxicon/system/cpu-capture-request.json";
         FILE* file=std::fopen(path,"rb");if(!file)return;
         char bytes[128]{};const auto size=std::fread(bytes,1,sizeof(bytes)-1,file);const bool good=!std::ferror(file);std::fclose(file);
@@ -82,10 +159,13 @@ struct StartCapture{
         if(std::rename(path,used)!=0)return;
         capture.store(true);remember(sceKernelGetThreadId());
         const auto thread=__real_sceKernelCreateThread("rbx_cpu_capture",worker,0x10000100,0x10000,0,SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,nullptr);
-        if(thread<0||sceKernelStartThread(thread,0,nullptr)<0){capture.store(false);if(thread>=0)__real_sceKernelDeleteThread(thread);}
+        if(thread<0||sceKernelStartThread(thread,0,nullptr)<0){capture.store(false);if(thread>=0)__real_sceKernelDeleteThread(thread);return;}
+        const auto sampler=__real_sceKernelCreateThread("rbx_phase_sampler",phaseSampler,0x10000100,0x8000,0,SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,nullptr);
+        if(sampler>=0&&sceKernelStartThread(sampler,0,nullptr)<0)__real_sceKernelDeleteThread(sampler);
     }
-} startCapture;
 }
+}
+extern "C" void vitaCpuCaptureStart(){static bool started=false;if(started)return;started=true;startCapture();}
 extern "C" SceUID __wrap_sceKernelCreateThread(const char* name,SceKernelThreadEntry entry,int priority,SceSize stack,SceUInt attr,int affinity,const SceKernelThreadOptParam* options){
     const auto id=__real_sceKernelCreateThread(name,entry,priority,stack,attr,affinity,options);remember(id);return id;
 }

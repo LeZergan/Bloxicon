@@ -5,6 +5,26 @@
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 // Production place details. All metadata comes from Bloxicon's exact original.
+// Shared one-line summaries for curation data (Discover cards and details).
+inline std::string placeRatingText(bool known,unsigned tenths,unsigned count){
+    if(!known||!count)return std::string();
+    return std::to_string(tenths/10)+"."+std::to_string(tenths%10)+"/5 ("+std::to_string(count)+")";
+}
+// Same wording as the website: "All N assets", "P/D assets, M missing",
+// "No external assets". Unknown (no fixer report yet) shows nothing.
+inline std::string placeAssetsText(bool known,unsigned detected,unsigned packed,unsigned missing,bool shortForm){
+    if(!known)return std::string();
+    if(!detected)return shortForm?std::string():"No external assets";
+    if(!missing)return shortForm?"All assets":"All "+std::to_string(detected)+" assets";
+    if(shortForm)return std::to_string(missing)+" missing";
+    return std::to_string(packed)+" of "+std::to_string(detected)+" assets";
+}
+inline std::string placeSizeText(unsigned long long bytes){
+    if(!bytes)return std::string();
+    if(bytes<1024ull*1024ull)return std::to_string((bytes+1023)/1024)+" KB";
+    const unsigned long long tenths=(bytes*10+512ull*1024ull)/(1024ull*1024ull);
+    return tenths>=100?std::to_string((tenths+5)/10)+" MB":std::to_string(tenths/10)+"."+std::to_string(tenths%10)+" MB";
+}
 inline const char* placeTestLabel(const std::string& status){
     if(status=="verified")return "Gameplay verified";
     if(status=="partial")return "Partial gameplay";
@@ -56,10 +76,19 @@ inline void drawGameDetailsContent(const std::string& title,const std::string& c
             uiTextEllipsized(x+14,y+36,value,ink,23,262,true);
             if(!note.empty())uiTextEllipsized(x+14,y+68,note,Design::muted,17,262);
         };
-        const std::string author=media.uploadedBy.empty()?(creator.empty()?"Archive collection":creator):media.uploadedBy;
-        tile(340,132,"Source",author,year.empty()?state:year+"  /  "+state,Design::ink);
-        tile(642,132,"Compatibility",placeTestLabel(media.testStatus),
-            media.testedBy.empty()?"":"Tested by "+media.testedBy,media.testStatus=="verified"?Design::positive:Design::ink);
+        const bool ownFile=source==installedSourceLabel("YOUR FILES");
+        const std::string author=ownFile?std::string("Your file"):
+            media.uploadedBy.empty()?(creator.empty()?"Archive collection":creator):media.uploadedBy;
+        tile(340,132,"Source",author,ownFile?std::string("my-places folder"):year.empty()?state:year+"  /  "+state,Design::ink);
+        std::string compatibilityNote=placeAssetsText(media.assetsKnown,media.assetsDetected,media.assetsPacked,media.assetsMissing,false);
+        const std::string rating=placeRatingText(media.ratingKnown,media.ratingTenths,media.ratingCount);
+        // The tile has one 262 px note line: keep the rating only when both fit.
+        if(!rating.empty()){
+            const std::string both=compatibilityNote+(compatibilityNote.empty()?"Rated ":"  /  Rated ")+rating;
+            if(compatibilityNote.empty()||loaderFont().measure(both,17,120,false)<=262)compatibilityNote=both;
+        }
+        if(compatibilityNote.empty()&&!media.testedBy.empty())compatibilityNote="Tested by "+media.testedBy;
+        tile(642,132,"Compatibility",placeTestLabel(media.testStatus),compatibilityNote,media.testStatus=="verified"?Design::positive:Design::ink);
         tile(340,246,"Online server",placeServerLabel(media),
             media.maxPlayers?std::to_string(media.players)+" / "+std::to_string(media.maxPlayers)+" players":"",Design::ink);
         std::string since;

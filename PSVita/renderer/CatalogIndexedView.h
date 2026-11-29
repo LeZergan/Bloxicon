@@ -5,6 +5,7 @@
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -38,6 +39,16 @@ public:
         if(selected.size()==size())return *this;
         CatalogIndexedView result;result.source=source;
         result.rows=std::make_shared<const Rows>(std::move(selected));return result;
+    }
+    // Stable reorder by a comparator over items; shares the same snapshot.
+    template<class Less> CatalogIndexedView sorted(const Less& less) const {
+        if(!source||size()<2)return *this;
+        Rows order;order.reserve(size());
+        for(size_t i=0;i<size();++i)order.push_back(rows?(*rows)[i]:static_cast<uint32_t>(i));
+        const auto& items=*source;
+        std::stable_sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b){return less(items[a],items[b]);});
+        CatalogIndexedView result;result.source=source;
+        result.rows=std::make_shared<const Rows>(std::move(order));return result;
     }
 };
 }

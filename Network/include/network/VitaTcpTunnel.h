@@ -15,6 +15,9 @@ namespace RBX { namespace Network {
 void vitaPrepareOnlineTransport();
 void vitaSetOnlineSession(const std::string& host, unsigned short port, const std::string& access, uint64_t until);
 void vitaClearOnlineSession();
+// True once after account tunnel channels kept failing before going live
+// (likely a rejected token): the account worker re-checks the session.
+bool vitaTakeOnlineAuthSuspect();
 bool vitaOnlineService(std::string& host,unsigned short& port);
 bool vitaConfigureAccountTunnel(unsigned int address,unsigned short port,const std::string& hostname);
 // SDK-compatible datagram boundary. Public endpoints switch only after a

@@ -5,6 +5,8 @@
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
+#include <algorithm>
+#include <cstdio>
 #include "VitaFileSystem.h"
 #include "VitaAtomicFile.h"
 #include "VitaDurableFile.h"
@@ -28,7 +30,10 @@ inline void directories(const std::string& path) {
 #endif
         VitaFileSystem::Status status={};
         if((result!=0&&errno!=EEXIST)||VitaFileSystem::status(folder,&status)!=0||(status.st_mode&S_IFMT)!=S_IFDIR)
+        {
+            std::fprintf(stderr,"Vita save folder failed: depth=%u result=%d errno=%d mode=0%o\n",unsigned(std::count(folder.begin(),folder.end(),'/')),result,errno,unsigned(status.st_mode));
             throw std::runtime_error("Could not create local player save storage");
+        }
 #if defined(RBX_HEADLESS_SERVER) && defined(RBX_PLATFORM_LINUX)
         if(result==0)VitaDurableFile::syncParent(folder);
 #endif

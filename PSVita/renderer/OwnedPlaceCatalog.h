@@ -5,6 +5,7 @@
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
+#include "VitaPlaceLimits.h"
 #include "CatalogDownloadPolicy.h"
 #include "HostedPlaceMetadata.h"
 #include <algorithm>
@@ -27,10 +28,12 @@ inline std::string blobHash(const std::string& data){
     boost::uuids::detail::sha1::digest_type digest;hash.get_digest(digest);std::ostringstream text;
     text<<std::hex<<std::setfill('0');for(unsigned word:digest)text<<std::setw(8)<<word;return text.str();
 }
-inline bool manifest(const std::string& data,std::vector<Page>& pages,size_t& records){
+// Index v2 (manifest version 1, .v2 pages): every record <= 48 MiB, for all clients.
+// Index v3 (manifest version 3, .v3 pages): may list fixed copies up to 80 MiB.
+inline bool manifest(const std::string& data,std::vector<Page>& pages,size_t& records,int index=2){
     if(data.empty()||data.size()>128u*1024u)return false;
     rapidjson::Document d;d.Parse<0>(data.c_str());
-    if(d.HasParseError()||!d.IsObject()||!d.HasMember("version")||!d["version"].IsInt()||d["version"].GetInt()!=1||
+    if(d.HasParseError()||!d.IsObject()||!d.HasMember("version")||!d["version"].IsInt()||d["version"].GetInt()!=(index==3?3:1)||
        !d.HasMember("records")||!d["records"].IsUint()||d["records"].GetUint()>65536||
        !d.HasMember("pages")||!d["pages"].IsArray()||d["pages"].Size()>128)return false;
     std::vector<Page> staged;std::set<std::string> seen;size_t total=0;
@@ -41,7 +44,7 @@ inline bool manifest(const std::string& data,std::vector<Page>& pages,size_t& re
         Page page;page.file=std::string(p["file"].GetString(),p["file"].GetStringLength());
         page.blob=std::string(p["blob_sha1"].GetString(),p["blob_sha1"].GetStringLength());
         page.bytes=p["bytes"].GetUint();page.records=p["records"].GetUint();
-        if(page.file.size()!=67||page.file.substr(64)!=".v2"||!CatalogDownloadPolicy::ownedObject(std::string(CatalogDownloadPolicy::poolOrigin())+"/place-pool/objects/"+page.file.substr(0,64))||
+        if(page.file.size()!=67||page.file.substr(64)!=(index==3?".v3":".v2")||!CatalogDownloadPolicy::ownedObject(std::string(CatalogDownloadPolicy::poolOrigin())+"/place-pool/objects/"+page.file.substr(0,64))||
            !CatalogDownloadPolicy::blobHash(page.blob)||!page.bytes||page.bytes>512u*1024u||!page.records||page.records>512||!seen.insert(page.file).second)return false;
         total+=page.records;staged.push_back(page);
     }
@@ -52,28 +55,34 @@ inline bool validPage(const Page& page,const std::string& data){return data.size
 
 // The caller supplies its platform's item constructor and extension validation.
 template<class Item,class Supported>
-bool parsePage(const std::string& data,size_t expected,std::vector<Item>& out,Supported supported){
+bool parsePage(const std::string& data,size_t expected,std::vector<Item>& out,Supported supported,int index=2){
     if(data.size()>512u*1024u)return false;
     std::istringstream input(data);std::string line;std::getline(input,line);
-    if(line!="RBXV_PLACE_INDEX\t2")return false;
+    if(line!=(index==3?"RBXV_PLACE_INDEX\t3":"RBXV_PLACE_INDEX\t2"))return false;
     std::vector<Item> staged;staged.reserve(std::min<size_t>(expected,512));
+    size_t oversized=0; // valid records larger than this console can take
     while(std::getline(input,line)){
         if(line.empty())continue;
-        if(line.size()>4096||staged.size()>=512)return false;
+        if(line.size()>4096||staged.size()+oversized>=512)return false;
         std::vector<std::string> f;size_t start=0;
         for(size_t i=0;i<=line.size();++i)if(i==line.size()||line[i]=='\t'){f.push_back(line.substr(start,i-start));start=i+1;}
         if(f.size()!=7||!supported(f[0])||!CatalogDownloadPolicy::ownedObject(f[1])||!CatalogDownloadPolicy::blobHash(f[6])||
            f[4].size()!=4||f[4].find_first_not_of("0123456789")!=std::string::npos||f[4]<"2004"||f[4]>"2016")return false;
         unsigned long long bytes=0;std::istringstream number(f[2]);number>>bytes;
-        if(!number||!number.eof()||!bytes||bytes>48ull*1024ull*1024ull)return false;
+        if(!number||!number.eof()||!bytes)return false;
+        // Skip, don't reject the page: the index may list places sized for
+        // consoles with more memory than this one was granted.
+        if(bytes>VitaPlaceLimits::downloadBytes()){++oversized;continue;}
         Item item(f[0],f[1],bytes,false,f[3]);item.year=f[4];item.creator=f[5];item.contentHash=f[6];
         item.description="Preserved archive copy. Gameplay compatibility has not been tested.";staged.push_back(std::move(item));
     }
-    if(staged.size()!=expected)return false;
+    if(staged.size()+oversized!=expected)return false;
     out.insert(out.end(),std::make_move_iterator(staged.begin()),std::make_move_iterator(staged.end()));return true;
 }
 
-struct Curation {std::string blob,status,uploader,gameId,artwork,serverStatus,description,credit,testedBy,artworkKind,launchScope;unsigned long long launches=0,launchSince=0;bool launchesKnown=false;bool recommended=false,serverKnown=false,serverAvailable=false;unsigned long long serverSampledAt=0;};
+struct Curation {std::string blob,status,uploader,gameId,artwork,serverStatus,description,credit,testedBy,artworkKind,launchScope;unsigned long long launches=0,launchSince=0;bool launchesKnown=false;bool recommended=false,serverKnown=false,serverAvailable=false;unsigned long long serverSampledAt=0;
+    bool assetsKnown=false;unsigned assetsDetected=0,assetsPacked=0,assetsMissing=0;
+    bool ratingKnown=false;unsigned ratingTenths=0,ratingCount=0;unsigned long long uploadedAt=0;bool vitaOriginal=false;std::string artworkCard;};
 template<class Item>
 bool applyCuration(const std::string& data,std::vector<Item>& items){
     if(data.empty()||data.size()>8u*1024u*1024u)return false;
@@ -91,24 +100,23 @@ bool applyCuration(const std::string& data,std::vector<Item>& items){
         if(!CatalogDownloadPolicy::ownedObject(std::string(CatalogDownloadPolicy::poolOrigin())+"/place-pool/objects/"+sha)||!CatalogDownloadPolicy::blobHash(record.blob)||
            (record.status!="untested"&&record.status!="native_loading"&&record.status!="partial"&&record.status!="verified"&&record.status!="broken")||
            (record.recommended&&record.status!="verified")||records.count(sha))return false;
-        if(r.HasMember("uploaded_by")){
-            if(!r["uploaded_by"].IsString()||r["uploaded_by"].GetStringLength()>20)return false;
+        // Optional presentation fields: an invalid value is dropped for this
+        // record only. Rejecting the whole file hid status, ratings and art for
+        // every place whenever one record carried a mismatched artwork path.
+        if(r.HasMember("uploaded_by")&&r["uploaded_by"].IsString()&&r["uploaded_by"].GetStringLength()<=20)
             record.uploader=std::string(r["uploaded_by"].GetString(),r["uploaded_by"].GetStringLength());
-        }
-        if(r.HasMember("game_id")){
-            if(!r["game_id"].IsString()||r["game_id"].GetStringLength()>32)return false;
+        if(r.HasMember("game_id")&&r["game_id"].IsString()&&r["game_id"].GetStringLength()<=32)
             record.gameId=std::string(r["game_id"].GetString(),r["game_id"].GetStringLength());
-        }
-        if(r.HasMember("artwork")){
-            if(!r["artwork"].IsString()||r["artwork"].GetStringLength()>2048)return false;
+        if(r.HasMember("artwork")&&r["artwork"].IsString()&&r["artwork"].GetStringLength()<=2048){
             record.artwork=std::string(r["artwork"].GetString(),r["artwork"].GetStringLength());
             if(!record.artwork.empty()){
                 const auto prefix=std::string("/api/v1/catalogue/")+record.gameId+"/art";
-                if(!hostedArtworkPath(record.artwork,sha)){
-                    if(record.artwork.compare(0,prefix.size(),prefix)||record.artwork.find_first_of("\\\r\n\t #")!=std::string::npos)return false;
-                    if(record.artwork.size()>prefix.size()&&record.artwork[prefix.size()]!='?')return false;
-                }
-                record.artwork=std::string(CatalogDownloadPolicy::poolOrigin())+record.artwork;
+                bool trusted=hostedArtworkPath(record.artwork,sha);
+                if(!trusted)
+                    trusted=!record.gameId.empty()&&!record.artwork.compare(0,prefix.size(),prefix)&&
+                        record.artwork.find_first_of("\\\r\n\t #")==std::string::npos&&
+                        (record.artwork.size()==prefix.size()||record.artwork[prefix.size()]=='?');
+                record.artwork=trusted?std::string(CatalogDownloadPolicy::poolOrigin())+record.artwork:std::string();
             }
         }
         const auto optionalText=[&](const char* key,size_t limit){if(!r.HasMember(key)||r[key].IsNull())return std::string();if(!r[key].IsString()||r[key].GetStringLength()>limit)return std::string();std::string value(r[key].GetString(),r[key].GetStringLength());return value.find('\0')==std::string::npos?value:std::string();};
@@ -123,11 +131,35 @@ bool applyCuration(const std::string& data,std::vector<Item>& items){
             record.serverKnown=now>0&&sampled<=static_cast<unsigned long long>(now)&&static_cast<unsigned long long>(now)-sampled<=15;
             record.serverAvailable=r["server_available"].GetBool();record.serverSampledAt=sampled;
         }
+        // Optional publisher fields; malformed values are ignored rather than
+        // rejecting the whole curation file.
+        if(r.HasMember("assets")&&r["assets"].IsObject()){
+            const auto& a=r["assets"];
+            if(a.HasMember("detected")&&a["detected"].IsUint()&&a.HasMember("packed")&&a["packed"].IsUint()&&a.HasMember("missing")&&a["missing"].IsUint()&&
+               a["detected"].GetUint()<=1000000&&a["packed"].GetUint()<=a["detected"].GetUint()&&a["missing"].GetUint()<=a["detected"].GetUint()){
+                record.assetsKnown=true;record.assetsDetected=a["detected"].GetUint();record.assetsPacked=a["packed"].GetUint();record.assetsMissing=a["missing"].GetUint();
+            }
+        }
+        if(r.HasMember("rating")&&r["rating"].IsObject()){
+            const auto& g=r["rating"];
+            if(g.HasMember("average")&&g["average"].IsNumber()&&g.HasMember("count")&&g["count"].IsUint()&&g["count"].GetUint()>0){
+                const double average=g["average"].GetDouble();
+                if(average>=1.0&&average<=5.0){record.ratingKnown=true;record.ratingTenths=unsigned(average*10.0+0.5);record.ratingCount=g["count"].GetUint();}
+            }
+        }
+        if(r.HasMember("artwork_card")&&r["artwork_card"].IsString()&&r["artwork_card"].GetStringLength()<=2048){
+            const std::string card(r["artwork_card"].GetString(),r["artwork_card"].GetStringLength());
+            if(hostedArtworkPath(card,sha))record.artworkCard=std::string(CatalogDownloadPolicy::poolOrigin())+card;
+        }
+        // v1.2 optional fields: first upload time and Vita platform originals.
+        if(r.HasMember("uploaded_at")&&r["uploaded_at"].IsUint64())record.uploadedAt=r["uploaded_at"].GetUint64();
+        if(r.HasMember("made_for")&&r["made_for"].IsString())record.vitaOriginal=std::string(r["made_for"].GetString(),r["made_for"].GetStringLength())=="vita";
         records[sha]=record;
     }
     for(auto& item:items){
         item.vitaTested=false;item.testerRecommended=false;item.vitaStatus.clear();item.uploadedBy.clear();item.catalogueGameId.clear();
-        item.thumbnailUrl.clear();item.testedBy.clear();item.artworkKind.clear();item.launchesKnown=false;item.launches=item.launchSince=0;item.launchScope.clear();item.serverKnown=item.serverAvailable=false;item.serverSampledAt=0;item.serverStatus.clear();
+        item.thumbnailUrl.clear();item.testedBy.clear();item.artworkKind.clear();item.launchesKnown=false;item.launches=item.launchSince=0;item.launchScope.clear();item.serverKnown=item.serverAvailable=false;item.serverSampledAt=0;item.serverStatus.clear();item.uploadedAt=0;item.vitaOriginal=false;item.thumbnailCardUrl.clear();
+        item.assetsKnown=item.ratingKnown=false;item.assetsDetected=item.assetsPacked=item.assetsMissing=item.ratingTenths=item.ratingCount=0;
         if(!CatalogDownloadPolicy::ownedObject(item.url))continue;
         const auto found=records.find(item.url.substr(item.url.size()-64));
         if(found==records.end()||found->second.blob!=item.contentHash)continue;
@@ -136,7 +168,11 @@ bool applyCuration(const std::string& data,std::vector<Item>& items){
         item.uploadedBy=record.uploader;item.catalogueGameId=record.gameId;
         if(!record.description.empty())item.description=record.description;
         item.testedBy=record.testedBy;item.artworkKind=record.artworkKind;item.launches=record.launches;item.launchesKnown=record.launchesKnown;item.launchScope=record.launchScope;item.launchSince=record.launchSince;
+        item.uploadedAt=record.uploadedAt;item.vitaOriginal=record.vitaOriginal;
+        if(!record.artwork.empty())item.thumbnailCardUrl=record.artworkCard;
         item.thumbnailUrl=record.artwork;item.serverStatus=record.serverStatus;item.serverKnown=record.serverKnown;item.serverAvailable=record.serverAvailable;item.serverSampledAt=record.serverSampledAt;
+        item.assetsKnown=record.assetsKnown;item.assetsDetected=record.assetsDetected;item.assetsPacked=record.assetsPacked;item.assetsMissing=record.assetsMissing;
+        item.ratingKnown=record.ratingKnown;item.ratingTenths=record.ratingTenths;item.ratingCount=record.ratingCount;
     }
     return true;
 }

@@ -21,7 +21,7 @@ inline void drawPersonIcon(PortraitArtwork* portraits,const std::string& name,fl
     uiText(x+(size-width)*.5f,y+(size-24)*.5f,letter,Design::focus,24,width,true);
 }
 inline void drawCommunityScreen(const RuntimeSettings& settings,LoaderInputHints& hints,const VitaCommunity::Client& client,
-    const std::vector<std::string>& lines,size_t textPage,bool confirmBlock,bool confirmRemove=false,unsigned focus=CommunityUI::Entries,size_t actionIndex=0,bool allowDiscovery=true,PortraitArtwork* portraits=nullptr){
+    const std::vector<std::string>& lines,size_t textPage,bool confirmBlock,bool confirmRemove=false,unsigned focus=CommunityUI::Entries,size_t actionIndex=0,bool allowDiscovery=true,PortraitArtwork* portraits=nullptr,float chatScroll=0){
     using namespace CommunityUI;using namespace VitaCommunity;
     const unsigned active=client.tab==Conversation?Friends:client.tab;
     communityHeading(settings,client.tab==Conversation?"Chat":tabName(client.tab));
@@ -40,19 +40,30 @@ inline void drawCommunityScreen(const RuntimeSettings& settings,LoaderInputHints
     if(client.tab==Conversation)drawCommunityButton({None,"Latest",toolbar(1)},false,!client.busy());
     if(client.tab==Find&&client.page.more)drawCommunityButton({None,"Next",toolbar(1)},false,!client.busy());
     if(client.tab==Conversation){
-        const auto bubbles=conversationBubbles(client.page,client.selected,textPage,[](const std::string& s){return loaderFont().measure(s,20);},&lines);
-        if(bubbles.empty()){
+        const auto layout=conversationLayout(client.page,[](const std::string& s){return loaderFont().measure(s,20);});
+        if(layout.bubbles.empty()){
             uiRoundRect(204,120,744,256,Design::cornerRadius,Design::surface);
             uiText(228,184,client.busy()?"Loading conversation":"Say hello",Design::ink,28,680,true);
             if(client.busy())drawLoaderActivity(228,226,25,19,3);
+        }else{
+            // Newest message at the bottom; chatScroll moves the view up.
+            const float view=chatViewBottom-chatViewTop;
+            const float origin=layout.height<=view?chatViewBottom-layout.height:chatViewBottom-layout.height+chatScroll;
+            glEnable(GL_SCISSOR_TEST);glScissor(196,int(544-chatViewBottom),752,int(view));
+            for(const auto& bubble:layout.bubbles){auto r=bubble.box;r.y+=origin;
+                if(r.y+r.h<chatViewTop||r.y>chatViewBottom)continue;
+                const auto& row=client.page.rows[bubble.row];
+                uiRoundRect(r.x,r.y,r.w,r.h,Design::cornerRadius,row.mine?Design::focusFill:Design::surface);
+                uiTextEllipsized(r.x+14,r.y+8,row.title,Design::muted,18,r.w-28,true);
+                for(size_t i=0;i<bubble.lines.size();++i)uiText(r.x+14,r.y+34+float(i)*22,bubble.lines[i],Design::ink,20,r.w-28);
+            }
+            glDisable(GL_SCISSOR_TEST);
+            const float maxScroll=chatMaxScroll(layout);
+            if(maxScroll>0){const float bar=std::max(28.f,view*view/layout.height);
+                const float travel=view-bar,pos=chatViewTop+travel*(1.f-chatScroll/maxScroll);
+                uiRoundRect(940,chatViewTop,4,view,2,Design::line);uiRoundRect(940,pos,4,bar,2,Design::muted);}
         }
-        for(const auto& bubble:bubbles){const auto& r=bubble.box;const auto& row=client.page.rows[bubble.row];
-            uiRoundRect(r.x,r.y,r.w,r.h,Design::cornerRadius,row.mine?Design::focusFill:Design::surface);
-            if(focus==Entries&&bubble.row==client.selected)uiFocusFrame(r,Design::focus,Design::cornerRadius);
-            uiTextEllipsized(r.x+14,r.y+8,row.title,Design::muted,18,r.w-28,true);
-            for(size_t i=0;i<bubble.lines.size();++i)uiText(r.x+14,r.y+34+float(i)*22,bubble.lines[i],Design::ink,20,r.w-28);
-        }
-    }else if(client.page.rows.empty()){
+    }else if(client.page.rows.empty()){    }else if(client.page.rows.empty()){
         uiRoundRect(196,120,752,320,Design::cornerRadius,Design::surface);
         const char* title=client.busy()?"Loading":client.tab==News?"No news yet":client.tab==Requests?"No pending requests":client.tab==Blocked?"No blocked players":client.tab==Find?"Search for a username":"Your friends will appear here";
         uiText(224,160,title,Design::ink,28,696,true);
@@ -92,9 +103,12 @@ inline void drawCommunityScreen(const RuntimeSettings& settings,LoaderInputHints
     }
     if(!client.notice.empty()&&client.notice!="Updated / PS Vita"&&client.notice!="Nothing here yet."&&client.notice!="Loading..."&&client.notice!="Loading community...")
         uiTextEllipsized(196,101,client.notice,Design::warning,18,752);
+    const char* toGame=loaderChromeInGame()?"Back to game":"";
+    if(client.tab==Conversation){hints.draw(12,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,"Write"},
+        {RBX::SDLK_GAMEPAD_DPADUP,"Scroll",RBX::SDLK_GAMEPAD_DPADDOWN},{RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONSTART,toGame}});return;}
     hints.draw(12,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,client.tab==News?"Read":"Select"},
         {RBX::SDLK_GAMEPAD_BUTTONX,client.tab==Conversation?"Write":client.tab==News?"":"Actions"},
-        {RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONL1,"Sections",RBX::SDLK_GAMEPAD_BUTTONR1}});
+        {RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONSTART,toGame},{RBX::SDLK_GAMEPAD_BUTTONL1,"Sections",RBX::SDLK_GAMEPAD_BUTTONR1}});
 }
 inline void drawNewsArticle(const RuntimeSettings& settings,LoaderInputHints& hints,const std::vector<std::string>& lines,size_t first){
     communityHeading(settings,"News");uiRoundRect(12,60,936,380,Design::cornerRadius,Design::surface);
@@ -115,10 +129,10 @@ template<class Sampler>void showNewsArticle(Sampler& sampler,const RuntimeSettin
             pressed|=loaderControlMask(hints.hit(x,y));if(x>912&&y>=60&&y<440)pressed|=y<250?SCE_CTRL_UP:SCE_CTRL_DOWN;
         }touching=touch.reportNum!=0;}
         if(boundary.suppress(pad.buttons,touching))pressed=0;
-        if(!boundary.blocked()&&(pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN))&&now>=repeatAt){pressed|=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN);repeatAt=now+160000;}
+        if(!boundary.blocked()&&(pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN))&&now>=repeatAt){pressed|=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN);repeatAt=now+100000;}
         if(pressed&SCE_CTRL_CIRCLE)return;if((pressed&SCE_CTRL_UP)&&first)--first;if((pressed&SCE_CTRL_DOWN)&&first+10<lines.size())++first;
         if(!loaderMenuRedraw(redraw,pad,touches))continue;
-        drawNewsArticle(settings,hints,lines,first);vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        drawNewsArticle(settings,hints,lines,first);vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }
 
@@ -129,13 +143,26 @@ template<class Sampler>std::string showBloxiconCommunity(Sampler& sampler,const 
     unsigned previous=~0u,focus=Entries;size_t actionIndex=0,textPage=0;uint64_t repeatAt=0,armedUntil=0;Action armed=None;std::string armedTarget;
     SceTouchPanelInfo panel={};sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT,&panel);bool touching=false;
     LoaderRenderCadence redraw(100000);
-    for(;;){if(queuedLoaderPage()!=PageCount)return {};VitaAccount::connector().tick();client.tick();SceCtrlData pad={};SceTouchData rear={};std::deque<SceTouchData> touches;sampler.read(pad,touches,rear);pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,settings.acceptCircle);applyLoaderStick(pad,stick);
+    float chatScroll=0,dragY=-1,chatHeight=0;size_t chatRows=0;std::string chatPeer;
+    for(;;){if(queuedLoaderPage()!=PageCount||loaderReturnToGame())return {};VitaAccount::connector().tick();client.tick();SceCtrlData pad={};SceTouchData rear={};std::deque<SceTouchData> touches;sampler.read(pad,touches,rear);pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,settings.acceptCircle);applyLoaderStick(pad,stick);
         unsigned pressed=pad.buttons&~previous;previous=pad.buttons;Action action=None;const auto now=sceKernelGetSystemTimeWide();
         const auto body=client.selected<client.page.rows.size()?client.page.rows[client.selected].body:std::string();
         auto lines=Geometry::paragraphLines(body,chatTextWidth,4096,[](const std::string& s){return loaderFont().measure(s,20);});
         auto actions=buttons(client,allowDiscovery,lines.size());actionIndex=std::min(actionIndex,actions.empty()?size_t(0):actions.size()-1);
         if(armed!=None&&now>=armedUntil)armed=None;
-        for(const auto& touch:touches){if(touch.reportNum&&!touching&&!boundary.blocked()){
+        const bool chatOpen=client.tab==Conversation;
+        ChatLayout chat;if(chatOpen)chat=conversationLayout(client.page,[](const std::string& s){return loaderFont().measure(s,20);});
+        // A different chat, or the first load of one, starts at the newest message.
+        if(!chatOpen||client.peer!=chatPeer){chatScroll=0;chatPeer=chatOpen?client.peer:std::string();}
+        // Scrolled up while a message arrives: keep the reading position.
+        else if(client.page.rows.size()!=chatRows&&chatScroll>0)chatScroll+=chat.height-chatHeight;
+        chatRows=client.page.rows.size();chatHeight=chat.height;
+        for(const auto& touch:touches){
+            if(chatOpen&&touch.reportNum){const float ty=(touch.report[0].y-panel.minAaY)*544.f/std::max(1,int(panel.maxAaY-panel.minAaY));
+                const float tx=(touch.report[0].x-panel.minAaX)*960.f/std::max(1,int(panel.maxAaX-panel.minAaX));
+                if(dragY>=0){chatScroll+=ty-dragY;dragY=ty;}else if(tx>=196&&ty>=chatViewTop&&ty<=chatViewBottom)dragY=ty;}
+            else dragY=-1;
+            if(touch.reportNum&&!touching&&!boundary.blocked()){
             const float x=(touch.report[0].x-panel.minAaX)*960.f/std::max(1,int(panel.maxAaX-panel.minAaX)),y=(touch.report[0].y-panel.minAaY)*544.f/std::max(1,int(panel.maxAaY-panel.minAaY));
             if(queueLoaderTab(x,y,PageHome))return {};
             bool used=false;
@@ -148,12 +175,19 @@ template<class Sampler>std::string showBloxiconCommunity(Sampler& sampler,const 
         }touching=touch.reportNum!=0;}
         if(boundary.suppress(pad.buttons,touching)){pressed=0;action=None;}
         const unsigned nav=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN|SCE_CTRL_LEFT|SCE_CTRL_RIGHT);
-        if(!boundary.blocked()&&nav&&now>=repeatAt){pressed|=nav;repeatAt=now+180000;}
+        if(!boundary.blocked()&&nav&&now>=repeatAt){pressed|=nav;repeatAt=now+100000;}
+        if(loaderChromeInGame()&&(pressed&SCE_CTRL_START)){loaderReturnToGame()=true;loaderUiSounds().play(UiSound::Move);return {};}
         if(pressed&SCE_CTRL_CIRCLE){if(focus==Actions){focus=Entries;armed=None;}else if(client.tab==Conversation){client.closeConversation();focus=Entries;}else return {};}
         if(pressed&(SCE_CTRL_LTRIGGER|SCE_CTRL_RTRIGGER)){client.switchTab(nextSection(client.tab,(pressed&SCE_CTRL_LTRIGGER)?-1:1));focus=Entries;textPage=0;armed=None;}
         if(pressed&SCE_CTRL_TRIANGLE)action=Refresh;
         if(pressed&SCE_CTRL_SQUARE){if(client.tab==Conversation)action=Write;else if(client.tab!=News)focus=focus==Actions?Entries:Actions;}
         if(focus==Sections){if(pressed&SCE_CTRL_UP)client.switchTab(nextSection(client.tab,-1));if(pressed&SCE_CTRL_DOWN)client.switchTab(nextSection(client.tab,1));if(pressed&(SCE_CTRL_RIGHT|SCE_CTRL_CROSS))focus=Entries;}
+        else if(focus==Entries&&chatOpen){
+            if(pressed&SCE_CTRL_LEFT)focus=Sections;
+            if(pressed&SCE_CTRL_UP)chatScroll+=48;
+            if(pressed&SCE_CTRL_DOWN)chatScroll-=48;
+            if(pressed&SCE_CTRL_CROSS)action=Write;
+        }
         else if(focus==Entries){
             if(pressed&SCE_CTRL_LEFT)focus=Sections;
             if((pressed&SCE_CTRL_RIGHT)&&!actions.empty())focus=Actions;
@@ -168,18 +202,21 @@ template<class Sampler>std::string showBloxiconCommunity(Sampler& sampler,const 
             if((pressed&SCE_CTRL_DOWN)&&actionIndex==1&&actions.size()==3)actionIndex=2;
             if((pressed&SCE_CTRL_CROSS)&&!actions.empty())action=actions[actionIndex].action;
         }
+        if(chatOpen){const int ry=int(pad.ry)-128;if(ry<-24||ry>24)chatScroll-=float(ry)/128.f*14.f;
+            chatScroll=std::max(0.f,std::min(chatScroll,chatMaxScroll(chat)));}
+        const bool chatMoving=chatOpen&&(dragY>=0||int(pad.ry)<104||int(pad.ry)>152);
         if(action!=None&&(!client.busy()||(action==Write&&!client.mutating())))try{
             const auto row=client.selected<client.page.rows.size()?client.page.rows[client.selected]:Row();loaderUiSounds().play(UiSound::Press);
             if(action!=Remove&&action!=Block)armed=None;
             switch(action){
             case Refresh:client.retry();break;
-            case ReadArticle:if(!row.id.empty()){showNewsArticle(sampler,settings,row);boundary.waitForRelease();previous=~0u;}break;
+            case ReadArticle:if(!row.id.empty()){showNewsArticle(sampler,settings,row);boundary.waitForRelease();previous=~0u;touching=false;dragY=-1;}break;
             case Chat:if(!row.title.empty())client.openConversation(row.title);focus=Entries;break;
             case Accept:case Cancel:case Unblock:case Add:if(!row.title.empty())client.relationship(row,action==Accept?"accept":action==Cancel?"remove":action==Unblock?"unblock":"request");break;
             case Remove:case Block:if(!row.title.empty()){if(armed==action&&armedTarget==row.id&&now<armedUntil){client.relationship(row,action==Remove?"remove":"block");armed=None;}else{armed=action;armedTarget=row.id;armedUntil=now+5000000;}}break;
-            case Search:{if(client.tab!=Find)client.switchTab(Find);bool accepted=false;auto query=promptText(u"Find player",client.query,20,&accepted);boundary.waitForRelease();if(accepted){client.stop();client.query=query;client.pageNumber=1;client.selected=0;client.page={};client.refresh();}focus=Entries;break;}
-            case Write:{client.stop();bool accepted=false;auto message=promptText(u"Private message",client.draft,400,&accepted);boundary.waitForRelease();if(accepted&&message.find_first_not_of(" \t\r\n")!=std::string::npos)client.message(message);else client.refresh();break;}
-            case Report:if(!row.title.empty()){bool accepted=false;auto details=promptText(u"Player report", "",400,&accepted);boundary.waitForRelease();if(accepted&&!details.empty()){VitaAccount::Doc d;d.SetObject();VitaAccount::addString(d,"username",row.title);VitaAccount::addString(d,"reason","other");VitaAccount::addString(d,"details",details);client.start({"/api/v1/reports",VitaAccount::json(d),VitaAccount::randomKey(),true});}}break;
+            case Search:{if(client.tab!=Find)client.switchTab(Find);bool accepted=false;auto query=promptText(u"Find player",client.query,20,&accepted);boundary.waitForRelease();touching=false;dragY=-1;if(accepted){client.stop();client.query=query;client.pageNumber=1;client.selected=0;client.page={};client.refresh();}focus=Entries;break;}
+            case Write:{client.stop();bool accepted=false;auto message=promptText(u"Private message",client.draft,400,&accepted);boundary.waitForRelease();touching=false;dragY=-1;if(accepted&&message.find_first_not_of(" \t\r\n")!=std::string::npos)client.message(message);else client.refresh();break;}
+            case Report:if(!row.title.empty()){bool accepted=false;auto details=promptText(u"Player report", "",400,&accepted);boundary.waitForRelease();touching=false;dragY=-1;if(accepted&&!details.empty()){VitaAccount::Doc d;d.SetObject();VitaAccount::addString(d,"username",row.title);VitaAccount::addString(d,"reason","other");VitaAccount::addString(d,"details",details);client.start({"/api/v1/reports",VitaAccount::json(d),VitaAccount::randomKey(),true});}}break;
             case Older:if(client.page.more){client.before=client.page.before;client.selected=0;client.refresh();}break;
             case Latest:client.before.clear();client.page={};client.selected=0;client.refresh();break;
             case NextResults:if(client.page.more){++client.pageNumber;client.selected=0;client.refresh();}break;
@@ -188,7 +225,7 @@ template<class Sampler>std::string showBloxiconCommunity(Sampler& sampler,const 
             default:break;
             }
         }catch(const std::exception& error){client.notice=error.what();client.changed=true;}
-        if(!loaderMenuRedraw(redraw,pad,touches)&&!client.changed)continue;
-        client.changed=false;drawCommunityScreen(settings,hints,client,lines,textPage,armed==Block,armed==Remove,focus,actionIndex,allowDiscovery,&portraits);vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        if(!chatMoving&&!loaderMenuRedraw(redraw,pad,touches)&&!client.changed)continue;
+        client.changed=false;drawCommunityScreen(settings,hints,client,lines,textPage,armed==Block,armed==Remove,focus,actionIndex,allowDiscovery,&portraits,chatScroll);vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }

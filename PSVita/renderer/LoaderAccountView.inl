@@ -95,7 +95,7 @@ bool showBloxiconAccount(Sampler& sampler,const RuntimeSettings& settings,bool f
         else if((pressed&SCE_CTRL_SQUARE)&&account.connected()&&offerCommunity){const auto title=showBloxiconCommunity(sampler,settings);if(!title.empty()){pendingCommunitySearch()=title;return false;}boundary.waitForRelease();previous=~0u;}
         if((pressed&SCE_CTRL_TRIANGLE)&&(account.connected()||account.waiting())){account.disconnect();loaderUiSounds().play(UiSound::Press);}
         if(!loaderMenuRedraw(redraw,pad,touches))continue;
-        drawAccountScreen(settings,hints,focus,forOnline,offerCommunity);vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        drawAccountScreen(settings,hints,focus,forOnline,offerCommunity);vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }
 

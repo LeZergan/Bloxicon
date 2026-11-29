@@ -9,8 +9,10 @@
 namespace VitaInput {
 enum RoutedShoulder : unsigned { BumperL=1, BumperR=2, TriggerL=4, TriggerR=8, ClickL=16, ClickR=32 };
 inline unsigned routeShoulders(bool left,bool right,unsigned rear,unsigned physicalMode,unsigned rearMode) {
-    const bool leftTrigger=physicalMode==1||physicalMode==3;
-    const bool rightTrigger=physicalMode==1||physicalMode==2;
+    // Mode 4 "Shooter": both shoulders fire as L2/R2; the D-pad drives the
+    // hotbar (routed in main.cpp while no GUI object is selected).
+    const bool leftTrigger=physicalMode==1||physicalMode==3||physicalMode==4;
+    const bool rightTrigger=physicalMode==1||physicalMode==2||physicalMode==4;
     unsigned result=(left?(leftTrigger?TriggerL:BumperL):0u)|(right?(rightTrigger?TriggerR:BumperR):0u);
     if(rearMode==3)return result;
     const bool l=(rear&L2)!=0,r=(rear&R2)!=0;

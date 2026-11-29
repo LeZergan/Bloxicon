@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
@@ -61,6 +62,14 @@ struct PackOpenReservation {
 };
 struct Directory {std::string prefix;std::vector<std::string> names;size_t position=0;struct dirent entry={};};
 std::map<DIR*,Directory> directories;
+// This toolchain's std::mutex and std::map are dynamically initialized. A
+// static constructor in another file may run before this file's globals and
+// open a file (1.3 r68 aborted: std::system_error EINVAL from locking the
+// still-zero gate). Until the globals below exist no pack can be mounted, so
+// every wrapper passes straight through. The flag itself is constant-initialized.
+std::atomic<bool> packStateReady{false};
+struct PackStateReadyMark {PackStateReadyMark(){packStateReady.store(true,std::memory_order_release);}} packStateReadyMark;
+inline bool packReady() {return packStateReady.load(std::memory_order_acquire);}
 uint32_t number(const unsigned char* p) {
     return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
 }
@@ -76,6 +85,7 @@ bool seekPhysical(_reent* r,int fd,File& file,uint32_t position) {
 }
 std::string key(const char* path);
 extern "C" DIR* __wrap_opendir(const char* path) {
+    if(!packReady())return __real_opendir(path);
     try {
     std::unique_lock<std::mutex> lock(gate);const auto name=key(path);
     const auto prefix=name+'/';auto item=entries.lower_bound(prefix);
@@ -103,6 +113,7 @@ extern "C" DIR* __wrap_opendir(const char* path) {
     } catch(const std::bad_alloc&) {_REENT->_errno=ENOMEM;return nullptr;}
 }
 extern "C" struct dirent* __wrap_readdir(DIR* handle) {
+    if(!packReady())return __real_readdir(handle);
     std::unique_lock<std::mutex> lock(gate);auto item=directories.find(handle);
     if(item==directories.end()) {lock.unlock();return __real_readdir(handle);}
     auto& dir=item->second;if(dir.position>=dir.names.size()) return nullptr;
@@ -119,17 +130,20 @@ extern "C" struct dirent* __wrap_readdir(DIR* handle) {
     return &dir.entry;
 }
 extern "C" int __wrap_readdir_r(DIR* handle,struct dirent* entry,struct dirent** result) {
+    if(!packReady())return __real_readdir_r(handle,entry,result);
     {std::unique_lock<std::mutex> lock(gate);
      if(!directories.count(handle)) {lock.unlock();return __real_readdir_r(handle,entry,result);}}
     const auto* next=__wrap_readdir(handle);if(next) {*entry=*next;*result=entry;} else *result=nullptr;
     return 0;
 }
 extern "C" int __wrap_closedir(DIR* handle) {
+    if(!packReady())return __real_closedir(handle);
     std::unique_lock<std::mutex> lock(gate);auto item=directories.find(handle);
     if(item==directories.end()) {lock.unlock();return __real_closedir(handle);}
     directories.erase(item);delete[] reinterpret_cast<unsigned char*>(handle);return 0;
 }
 extern "C" void __wrap_rewinddir(DIR* handle) {
+    if(!packReady()){__real_rewinddir(handle);return;}
     std::unique_lock<std::mutex> lock(gate);auto item=directories.find(handle);
     if(item==directories.end()) {lock.unlock();__real_rewinddir(handle);return;}
     item->second.position=0;
@@ -237,6 +251,7 @@ bool mountVitaRuntimePack(const char* path) {try{return mountPack(path,false);}c
 bool appendVitaRuntimePack(const char* path) {try{return mountPack(path,true);}catch(const std::bad_alloc&){return false;}}
 bool appendVitaUserPack(const char* path) {try{return mountPack(path,true,true);}catch(const std::bad_alloc&){return false;}}
 extern "C" bool vita_runtime_pack_has_file(const char* path) {
+    if(!packReady())return false;
     try {
         const auto name=key(path);
         {std::lock_guard<std::mutex> lock(gate);if(entries.find(name)==entries.end())return false;}
@@ -261,6 +276,7 @@ bool vitaRuntimePackIdentity(const char* path,std::string& identity) {
     return true;
 }
 extern "C" int __wrap__open_r(_reent* r,const char* path,int flags,int mode) {
+    if(!packReady())return __real__open_r(r,path,flags,mode);
     // C syscall wrappers must report allocation failure rather than throwing
     // through newlib. Close the real descriptor if map admission fails.
     int fd=-1;PackOpenReservation reservation;
@@ -297,6 +313,7 @@ extern "C" int __wrap__open_r(_reent* r,const char* path,int flags,int mode) {
     return fd;
 }
 extern "C" _ssize_t __wrap__read_r(_reent* r,int fd,void* data,size_t bytes) {
+    if(!packReady())return __real__read_r(r,fd,data,bytes);
     const auto owner=findFile(fd);
     if(!owner) return __real__read_r(r,fd,data,bytes);
     // Independent asset workers can read/inflate in parallel. The map lock
@@ -357,6 +374,7 @@ extern "C" _ssize_t __wrap__read_r(_reent* r,int fd,void* data,size_t bytes) {
     return read;
 }
 extern "C" _off_t __wrap__lseek_r(_reent* r,int fd,_off_t offset,int origin) {
+    if(!packReady())return __real__lseek_r(r,fd,offset,origin);
     const auto owner=findFile(fd);
     if(!owner) {
         VitaNewlibFdLease lease(fd);
@@ -373,6 +391,7 @@ extern "C" _off_t __wrap__lseek_r(_reent* r,int fd,_off_t offset,int origin) {
     file.position=position;return position;
 }
 extern "C" int __wrap__close_r(_reent* r,int fd) {
+    if(!packReady())return __real__close_r(r,fd);
     const auto owner=findFile(fd);
     if(!owner) return __real__close_r(r,fd);
     std::lock_guard<std::mutex> lock(owner->gate);
@@ -384,6 +403,7 @@ extern "C" int __wrap__close_r(_reent* r,int fd) {
     return __real__close_r(r,fd);
 }
 extern "C" int __wrap__fstat_r(_reent* r,int fd,struct stat* st) {
+    if(!packReady())return __real__fstat_r(r,fd,st);
     const auto owner=findFile(fd);
     if(!owner) {
         VitaNewlibFdLease lease(fd);
@@ -395,6 +415,7 @@ extern "C" int __wrap__fstat_r(_reent* r,int fd,struct stat* st) {
     describe(st,owner->entry.size);return 0;
 }
 extern "C" int __wrap__stat_r(_reent* r,const char* path,struct stat* st) {
+    if(!packReady())return __real__stat_r(r,path,st);
     try {
     const auto name=key(path);
     // An SD-card probe for a loose override must not block all archive streams.

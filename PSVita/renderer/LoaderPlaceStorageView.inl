@@ -19,7 +19,7 @@ bool showPlaceStorageActions(Sampler& sampler,const RuntimeSettings& settings,co
         sampler.read(pad,touches,rear);pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,Design::acceptCircle);
         unsigned pressed=pad.buttons&~previous;previous=pad.buttons;
         const uint64_t now=sceKernelGetSystemTimeWide();const unsigned nav=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN);
-        if(nav&&(nav!=previousNav||now>=nextRepeat)){pressed|=nav;nextRepeat=now+(nav!=previousNav?330000:105000);}previousNav=nav;
+        if(nav&&(nav!=previousNav||now>=nextRepeat)){pressed|=nav;nextRepeat=now+(nav!=previousNav?260000:70000);}previousNav=nav;
         for(const auto& touch:touches){if(touch.reportNum&&!wasTouch){
             const float x=(touch.report[0].x-panel.minAaX)*960.f/std::max(1,int(panel.maxAaX-panel.minAaX));
             const float y=(touch.report[0].y-panel.minAaY)*544.f/std::max(1,int(panel.maxAaY-panel.minAaY));

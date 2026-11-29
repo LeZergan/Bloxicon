@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <openssl/sha.h>
+#include "util/VitaSha256.h"
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <cstdio>
@@ -16,12 +16,7 @@ std::map<unsigned, std::string> vitaShaderKeys;
 
 std::string vitaDigest(const void* bytes, size_t size)
 {
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(static_cast<const unsigned char*>(bytes), size, digest);
-    const char hex[] = "0123456789abcdef";
-    std::string result;
-    for (unsigned char b: digest) { result += hex[b >> 4]; result += hex[b & 15]; }
-    return result;
+    return RBX::VitaSha256::hexDigest(bytes, size);
 }
 
 std::string vitaProgramCachePath(unsigned vertex, unsigned fragment)
@@ -31,6 +26,32 @@ std::string vitaProgramCachePath(unsigned vertex, unsigned fragment)
     sceIoMkdir("ux0:/data/Bloxicon", 0777);
     sceIoMkdir("ux0:/data/Bloxicon/system/programs", 0777);
     return "ux0:/data/Bloxicon/system/programs/" + vitaDigest(key.data(), key.size()) + ".bin";
+}
+
+// Vita 1.2 shared per-place cache (PSVita/renderer/VitaPrebake.h): note each
+// program a session uses ("L" loaded from cache, "C" compiled now) and the
+// ABI, so the loader can upload new programs and fetch a place's set.
+void vitaNoteProgram(const std::string& path, bool cached)
+{
+    static bool abiWritten = false;
+    if (!abiWritten)
+    {
+        abiWritten = true;
+        if (FILE* f = std::fopen("ux0:/data/Bloxicon/system/programs/abi.txt", "wb"))
+        {
+            std::fputs(RBX_VITAGL_CACHE_ABI, f);
+            std::fclose(f);
+        }
+    }
+    const size_t slash = path.find_last_of('/');
+    const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1, 64);
+    static std::map<std::string, bool> noted;
+    if (name.size() != 64 || !noted.insert(std::make_pair(name, cached)).second) return;
+    if (FILE* f = std::fopen("ux0:/data/Bloxicon/system/programs/session.txt", "ab"))
+    {
+        std::fprintf(f, "%c %s\n", cached ? 'L' : 'C', name.c_str());
+        std::fclose(f);
+    }
 }
 
 bool vitaLoadProgram(unsigned program, const std::string& path)

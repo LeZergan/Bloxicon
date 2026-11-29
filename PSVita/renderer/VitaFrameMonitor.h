@@ -6,9 +6,11 @@
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
 #include "rbx/VitaJobMonitor.h"
@@ -23,6 +25,28 @@ class VitaFrameMonitor
     std::atomic<unsigned> frame;
     std::atomic<bool> active, running;
     SceUID thread, renderThread;
+
+    struct PhaseTime { const char* name; uint64_t total; uint32_t worst; };
+    static const unsigned kMaxPhases = 48;
+    PhaseTime phaseTimes[kMaxPhases] = {};
+    unsigned phaseTimeCount = 0;
+    uint64_t phaseStarted = 0;
+    bool timing = false;
+
+    void accountPhase(const char* name, uint64_t spent)
+    {
+        if (!name) return;
+        unsigned i = 0;
+        while (i < phaseTimeCount && phaseTimes[i].name != name) ++i;
+        if (i == phaseTimeCount)
+        {
+            if (phaseTimeCount == kMaxPhases) return;
+            phaseTimes[phaseTimeCount++] = PhaseTime{name, 0, 0};
+        }
+        phaseTimes[i].total += spent;
+        const uint32_t clipped = spent > 0xffffffffull ? 0xffffffffu : uint32_t(spent);
+        if (clipped > phaseTimes[i].worst) phaseTimes[i].worst = clipped;
+    }
 
     static uint32_t milliseconds()
     {
@@ -79,7 +103,12 @@ class VitaFrameMonitor
             {
                 const uint32_t lastFrame = self.heartbeat.load();
                 const uint32_t elapsed = milliseconds() - lastFrame;
-                const bool stalled = elapsed >= 15000;
+                // 1.2.1: a modal screen (Players screen, chat keyboard) runs
+                // its own loop and is labelled "modal: ...". Player logs held
+                // dozens of false "stalls" from players simply using those.
+                const char* current = self.phase.load();
+                const bool modal = current && std::strncmp(current, "modal:", 6) == 0;
+                const bool stalled = !modal && elapsed >= 15000;
                 const uint32_t now = milliseconds();
                 if (now - lastSnapshot >= 5000&&VitaLoaderDiagnostics::detailed().load(std::memory_order_relaxed))
                 {
@@ -139,10 +168,49 @@ public:
         active.store(true);
     }
 
+    // Opt-in wall time per render-thread phase (Settings > Advanced >
+    // Performance logs). Every existing phase label is a string literal, so a
+    // pointer identifies it; the table is bounded and touched only by the
+    // render thread. Cost when enabled: one clock read per phase change.
+    void enablePhaseTiming(bool enabled)
+    {
+        timing = enabled;
+        phaseStarted = 0;
+    }
+
+    // Read-only view for the opt-in CPU capture's phase sampler.
+    std::atomic<const char*>* phaseSource() { return &phase; }
+
     VitaFrameMonitor& operator=(const char* nextPhase)
     {
+        if (timing)
+        {
+            const uint64_t now = sceKernelGetSystemTimeWide();
+            if (phaseStarted)
+                accountPhase(phase.load(std::memory_order_relaxed), now - phaseStarted);
+            phaseStarted = now;
+        }
         phase.store(nextPhase);
         return *this;
+    }
+
+    // Writes the phases that used the most time since the previous report,
+    // as average ms per frame plus the worst single occurrence, then resets.
+    void reportPhases(FILE* out, unsigned frames)
+    {
+        if (!timing || !phaseTimeCount || !frames) return;
+        unsigned order[kMaxPhases];
+        for (unsigned i = 0; i < phaseTimeCount; ++i) order[i] = i;
+        std::sort(order, order + phaseTimeCount, [this](unsigned a, unsigned b) {
+            return phaseTimes[a].total > phaseTimes[b].total; });
+        std::fprintf(out, "Frame phases %u frames (avg ms/frame, worst ms):", frames);
+        for (unsigned k = 0; k < phaseTimeCount && k < 12; ++k)
+        {
+            const PhaseTime& p = phaseTimes[order[k]];
+            std::fprintf(out, " [%s %.2f %.1f]", p.name, p.total * .001 / frames, p.worst * .001);
+        }
+        std::fprintf(out, "\n");
+        phaseTimeCount = 0;
     }
 
     operator const char*() const { return phase.load(); }

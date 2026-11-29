@@ -135,11 +135,29 @@ bool tunnelPending(const TunnelChannel& channel, int error)
     return tunnelWouldBlock(error) || (channel.connecting &&
         tunnelErrorIs(error, SCE_NET_ENOTCONN, int(SCE_NET_ERROR_ENOTCONN)));
 }
+// Vita 1.2: account (TLS) channels that fail before going live back off, so a
+// rejected/expired token cannot make RakNet reopen the gateway every second.
+// After 3 consecutive failures: 2, 4, 8, 16, then 30 s; the account worker is
+// asked to re-check (and refresh) the session. A live channel resets it.
+unsigned secureFailures = 0;
+uint64_t secureRetryAt = 0;
+std::atomic<bool> onlineAuthSuspect(false);
 void failTunnel(TunnelChannel& channel, const char* operation, int result, int error)
 {
     if (!channel.failed)
+    {
         std::fprintf(stderr, "Vita TCP %s failed: result=%d error=%d port=%u\n",
             operation, result, error, unsigned(sceNetNtohs(channel.endpoint.sin_port)));
+        if (channel.secure && !channel.live && ++secureFailures >= 3)
+        {
+            const unsigned step = std::min(secureFailures - 3, 4u);
+            const uint64_t delay = std::min<uint64_t>(30000000ull, 2000000ull << step);
+            secureRetryAt = sceKernelGetSystemTimeWide() + delay;
+            onlineAuthSuspect.store(true);
+            std::fprintf(stderr, "Vita TCP account channel backoff %u ms after %u failures\n",
+                unsigned(delay / 1000), secureFailures);
+        }
+    }
     channel.failed = true;
 }
 bool tunnelEnabled(unsigned int address)
@@ -202,6 +220,31 @@ bool connectTunnel(TunnelChannel& channel,unsigned short port,bool accountRoute,
     const int enabled=1;
     if(sceNetSetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_NBIO,&enabled,sizeof(enabled))<0)return false;
     sceNetSetsockopt(channel.socket,SCE_NET_IPPROTO_TCP,SCE_NET_TCP_NODELAY,&enabled,sizeof(enabled));
+    if(sceNetNtohs(channel.endpoint.sin_port)==31877) {
+        // Place/asset downloads keep up to 2 MiB of replies in flight. The
+        // receive buffer bounds the advertised TCP window (window/RTT), so set
+        // it before connecting; gameplay channels keep the system default.
+        int initial=0,granted=0;unsigned length=sizeof(initial);
+        sceNetGetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_RCVBUF,&initial,&length);
+        int wanted=2*1024*1024;
+        int result=sceNetSetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_RCVBUF,&wanted,sizeof(wanted));
+        // A kernel that refuses the larger buffer keeps the verified 512 KiB.
+        if(result<0){wanted=512*1024;result=sceNetSetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_RCVBUF,&wanted,sizeof(wanted));}
+        length=sizeof(granted);sceNetGetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_RCVBUF,&granted,&length);
+        std::fprintf(stderr,"Vita transfer TCP receive buffer: default=%d requested=%d result=0x%08x granted=%d\n",
+            initial,wanted,unsigned(result),granted);
+    } else {
+        // Gameplay channels upload the 1.7 MB outfit right after joining. The
+        // send buffer bounds bytes in flight (buffer/RTT), and the default left
+        // uploads near 35 KB/s with the Vita's queue full (Vita 1.2).
+        int initial=0,granted=0;unsigned length=sizeof(initial);
+        sceNetGetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_SNDBUF,&initial,&length);
+        int wanted=128*1024;
+        const int result=initial<wanted?sceNetSetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_SNDBUF,&wanted,sizeof(wanted)):0;
+        length=sizeof(granted);sceNetGetsockopt(channel.socket,SCE_NET_SOL_SOCKET,SCE_NET_SO_SNDBUF,&granted,&length);
+        std::fprintf(stderr,"Vita gameplay TCP send buffer: default=%d requested=%d result=0x%08x granted=%d\n",
+            initial,wanted,unsigned(result),granted);
+    }
     // Normalize POSIX RakNet addresses before calling Sony's socket API.
     auto destination=channel.endpoint;
     destination.sin_len=sizeof(destination);
@@ -250,6 +293,14 @@ void flushTunnel(TunnelChannel& channel)
     if (channel.secure && !channel.secure->progress()) {
         if(channel.legacyPort&&!channel.secure->readyForAdmission()&&
             (channel.secure->failed||sceKernelGetSystemTimeWide()>=channel.routeDeadline)) {
+            // 1.3.3: say why a route was left (players' logs only showed the
+            // route finally selected).
+            static unsigned routeReports=0;
+            if(routeReports<16&&channel.nextRoute){
+                ++routeReports;
+                std::fprintf(stderr,"Vita secure game route %u left: %s\n",unsigned(channel.routes[channel.nextRoute-1]),
+                    channel.secure->failed?"failed":"timed out");
+            }
             if(nextAccountIngress(channel))return;
             failTunnel(channel,"all secure routes",-1,ECONNREFUSED);
             return;
@@ -294,6 +345,7 @@ TunnelChannel* findTunnel(int owner, const SceNetSockaddrIn& endpoint, bool crea
     const bool accountRoute=std::find(accountRoutes.begin(),accountRoutes.end(),endpoint.sin_addr.s_addr)!=accountRoutes.end();
     if(requiresTcp(endpoint.sin_addr.s_addr) && (!accountRoute || !onlineTls || onlineAccess.empty() ||
         sceKernelGetSystemTimeWide()>=onlineUntil))return NULL;
+    if(accountRoute && sceKernelGetSystemTimeWide()<secureRetryAt)return NULL;
     std::unique_ptr<TunnelChannel> channel(new TunnelChannel(owner, endpoint));
     unsigned short ingress=tunnelPort;
     for(const auto& route:tunnelRoutes)if(route.first==endpoint.sin_addr.s_addr) {ingress=route.second;break;}
@@ -357,7 +409,13 @@ void vitaPrepareOnlineTransport()
 void vitaSetOnlineSession(const std::string& host,unsigned short port,const std::string& access,uint64_t until)
 {
     std::lock_guard<std::mutex> lock(tunnelMutex);
+    // A new token may succeed at once: drop any backoff earned by the old one.
+    if(access!=onlineAccess){secureFailures=0;secureRetryAt=0;}
     onlineHost=host;onlinePort=port;std::fill(onlineAccess.begin(),onlineAccess.end(),0);onlineAccess=access;onlineUntil=until;
+}
+bool vitaTakeOnlineAuthSuspect()
+{
+    return onlineAuthSuspect.exchange(false);
 }
 void vitaClearOnlineSession()
 {
@@ -581,6 +639,7 @@ static int receiveSocket(int owner, int socket, bool posix, void* data, unsigned
             if (!channel.live)
                 std::fprintf(stderr, "Vita TCP channel ready: port=%u\n", unsigned(sceNetNtohs(channel.endpoint.sin_port)));
             channel.live = true; enableTunnel(channel.endpoint.sin_addr.s_addr);
+            if (channel.secure) { secureFailures = 0; secureRetryAt = 0; }
             if (receiveState) receiveState->receiveCursor = (index + 1) % tunnelChannels.size();
             return int(copied);
         }

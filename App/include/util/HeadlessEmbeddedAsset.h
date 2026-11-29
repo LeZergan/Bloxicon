@@ -46,7 +46,20 @@ inline std::string requestId(const std::string& request) {
     if (endpoint!="/asset" && endpoint!="/asset/" && endpoint!="/v1/asset" && endpoint!="/v1/asset/") return "";
     const auto parameters=path.substr(query+1);
     if (parameters.compare(0,3,"id=")!=0)return "";
-    const auto id=parameters.substr(3);return numericId(id)?id:"";
+    const auto amp=parameters.find('&');
+    const auto id=parameters.substr(3,amp==std::string::npos?std::string::npos:amp-3);
+    if (!numericId(id)) return "";
+    // Original servers append request context that does not select a
+    // different asset. Anything else (e.g. version) keeps the URL path.
+    for (size_t at=amp; at!=std::string::npos;) {
+        const auto next=parameters.find('&',at+1);
+        const auto pair=parameters.substr(at+1,next==std::string::npos?std::string::npos:next-at-1);
+        const auto equals=pair.find('=');
+        const auto key=pair.substr(0,equals);
+        if (equals==std::string::npos || (key!="serverplaceid" && key!="clientinsert")) return "";
+        at=next;
+    }
+    return id;
 }
 // Assets are published by the native loader in its per-place writable cache.
 // Reject nonnumeric identifiers and bounded-read failures without rewriting IDs.

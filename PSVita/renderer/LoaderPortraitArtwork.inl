@@ -11,7 +11,9 @@ class PortraitArtwork {
         std::string username;
         uint64_t used=0,retryAt=0;
     };
-    std::array<Entry,8> entries;
+    // A scrolled 15+ friend list must not evict portraits it just loaded
+    // (160x160 RGBA, ~100 KB each).
+    std::array<Entry,16> entries;
     LoaderAsyncTask<LoaderFileTexture::Decoded> pending;
     std::string owner,active;
     uint64_t now=0;
@@ -41,7 +43,9 @@ class PortraitArtwork {
         return LoaderFileTexture::decodeBytes(bytes.data(),size,160,cancel);
     }
     catch(const VitaAccount::ApiError& error){
-        if(error.code=="portrait_unavailable")return {};
+        // Both mean "no portrait for this name": guests, your own name and
+        // blocked players answer player_unavailable. Only real errors retry fast.
+        if(error.code=="portrait_unavailable"||error.code=="player_unavailable")return {};
         throw;
     }
 public:
@@ -57,9 +61,11 @@ public:
         LoaderFileTexture::Decoded portrait;std::string error;
         const auto result=pending.poll(portrait,error);
         for(auto& entry:entries)if(entry.username==active){
-            entry.retryAt=now+30000000;
+            // Still rendering (error reply): ask again soon. Known-unavailable
+            // (empty reply): back off so the friend-avatar rate limit holds.
+            entry.retryAt=now+(result==decltype(pending)::Ready?60000000:6000000);
             if(result==decltype(pending)::Ready&&!portrait.rgba.empty()&&entry.image.upload(portrait))
-                entry.retryAt=UINT64_MAX;
+                entry.retryAt=now+300000000; // re-check outfit changes every 5 min; the old image stays until a new one arrives
             break;
         }
         active.clear();

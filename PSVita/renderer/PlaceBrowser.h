@@ -29,6 +29,10 @@
 #include "VitaLoaderDiagnostics.h"
 #include "util/VitaPlaceFixes.h"
 
+#ifdef __vita__
+// Defined in main.cpp; read by the embedded core-script table.
+extern "C" int bloxiconVitaCoreUi;
+#endif
 namespace VitaBrowser {
 struct Place { std::string path, name, source; };
 
@@ -36,6 +40,7 @@ struct RuntimeSettings : UserPreferences
 {
     bool autoAssetRepair;
     bool performanceLogging;
+    bool logCollection = true; // v1.2: send session logs after each game (Settings > Advanced)
     bool prebuildSceneClusters;
     bool lock30Fps; // Legacy config field; fpsCap controls the current limiter.
     bool vsync;
@@ -76,6 +81,8 @@ inline bool readLoaderSettings(std::istream& input,RuntimeSettings& settings)
             settings.placeFixes = static_cast<unsigned>(std::strtoul(value.c_str(), NULL, 10)) & 127u;
         else if (key == "performance_logging")
             settings.performanceLogging = value == "1";
+        else if (key == "log_collection")
+            settings.logCollection = value != "0";
         else if (key == "prebuild_scene_clusters")
             settings.prebuildSceneClusters = value == "1";
         else if (key == "fps_lock_30")
@@ -139,15 +146,28 @@ inline RuntimeSettings loadSettings()
         // Older settings inherited half of the saved game volume.
         if(!readLoaderSettings(input,settings))settings.buttonVolume=settings.gameVolume/2;
     }
+    // v1.2: settings saved before ui_defaults=12 adopt the Bloxicon look once
+    // (loader accents and the Bloxicon in-game bar); later choices are kept.
+    if(saved.find("ui_defaults=")==std::string::npos){
+        settings.bloxiconMode=true;
+        settings.ingameInterface=0;
+    }
+#ifdef __vita__
+    bloxiconVitaCoreUi = settings.ingameInterface == 0 ? 1 : 0;
+#endif
     return settings;
 }
 
 inline bool saveSettings(const RuntimeSettings& settings)
 {
+#ifdef __vita__
+    bloxiconVitaCoreUi = settings.ingameInterface == 0 ? 1 : 0; // applies to the next game
+#endif
     std::ostringstream output;
     output << "auto_asset_repair=" << (settings.autoAssetRepair ? 1 : 0) << '\n'
         << "place_fixes=" << settings.placeFixes << '\n'
         << "performance_logging=" << (settings.performanceLogging ? 1 : 0) << '\n'
+        << "log_collection=" << (settings.logCollection ? 1 : 0) << '\n'
         << "prebuild_scene_clusters=" << (settings.prebuildSceneClusters ? 1 : 0) << '\n'
         << "fps_lock_30=" << (settings.fpsCap == 30) << '\n'
         << "vsync=" << (settings.vsync ? 1 : 0) << '\n'
@@ -174,7 +194,7 @@ inline std::string placeSettingsPath(const std::string& place) {
     return "ux0:/data/Bloxicon/system/place-settings/"+placeSettingsKey(place)+".cfg";
 }
 inline bool placePreferenceKey(const std::string& key) {
-    return key!="dark_mode" && key!="bloxicon_mode" && key!="show_chat_button" && key!="accept_circle" && key!="menu_music" && key!="music_volume" && key!="music_loop";
+    return key!="dark_mode" && key!="bloxicon_mode" && key!="show_chat_button" && key!="ingame_ui" && key!="ui_defaults" && key!="accept_circle" && key!="menu_music" && key!="music_volume" && key!="music_loop";
 }
 inline RuntimeSettings settingsForPlace(const RuntimeSettings& global,const std::string& place) {
     RuntimeSettings result=global;
@@ -255,15 +275,44 @@ inline void scan(const std::string& root, const std::string& source, std::vector
     }
     closedir(dir);
 }
+// Names and sizes of the playable files in my-places. The launcher compares
+// it every few seconds so files copied with VitaShell/FTP appear on their own.
+inline void myPlacesSignature(const std::string& root, std::string& out, unsigned depth = 0)
+{
+    DIR* dir = opendir(root.c_str());
+    if (!dir) return;
+    while (dirent* entry = readdir(dir))
+    {
+        const std::string name = entry->d_name;
+        if (name.empty() || name[0] == '.' || out.size() > 65536) continue;
+        const std::string path = root + "/" + name;
+        struct stat info = {};
+        if (stat(path.c_str(), &info) != 0) continue;
+        if (S_ISDIR(info.st_mode) && depth < 4) myPlacesSignature(path, out, depth + 1);
+        else if (S_ISREG(info.st_mode) && supported(name))
+            out += path + "|" + std::to_string(static_cast<unsigned long long>(info.st_size)) + ";";
+    }
+    closedir(dir);
+}
+inline std::string myPlacesSignature()
+{
+    std::string out;
+    myPlacesSignature("ux0:/data/Bloxicon/my-places", out);
+    return out;
+}
 inline std::vector<Place> places()
 {
     sceIoMkdir("ux0:/data/Bloxicon", 0777);
     sceIoMkdir("ux0:/data/Bloxicon/places", 0777);
+    // Players copy their own .rbxl / .rbxlx files here (VitaShell, FTP) to
+    // playtest them solo before uploading. Originals are never modified.
+    sceIoMkdir("ux0:/data/Bloxicon/my-places", 0777);
     std::vector<Place> result;
+    scan("ux0:/data/Bloxicon/my-places", "YOUR FILES", result);
     scan("ux0:/data/Bloxicon/places", "MY LEVELS", result);
     scan("app0:/maps", "INSTALLED", result);
     std::stable_sort(result.begin(), result.end(), [](const Place& a, const Place& b) {
-        if (a.source != b.source) return a.source == "MY LEVELS";
+        if (a.source != b.source) return a.source == "YOUR FILES" || (a.source == "MY LEVELS" && b.source != "YOUR FILES");
         return foldedPlaceNameLess(a.name,b.name);
     });
     return result;

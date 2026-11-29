@@ -53,6 +53,6 @@ bool showStalledGame(Sampler& sampler, const RuntimeSettings& settings, bool scr
             uiText(b.x+16,b.y+12,i?"Keep waiting":"Return to library",Design::focus,20,b.w-32,!i);}
         hints.draw(Design::margin, Design::promptsY, 936, {
             {RBX::SDLK_GAMEPAD_BUTTONA, "Library"}, {RBX::SDLK_GAMEPAD_BUTTONB, "Keep waiting"}}, 16);
-        vglSwapBuffers(GL_FALSE); sceKernelDelayThread(8000);
+        vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }

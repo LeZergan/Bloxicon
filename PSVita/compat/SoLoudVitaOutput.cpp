@@ -59,7 +59,9 @@ static int vitaOutput(SceSize,void* args) {
  // startup. Unsupported firmware keeps the existing priority and output.
  const int priorityResult=sceKernelChangeThreadPriority(sceKernelGetThreadId(),64);
  std::fprintf(stderr,"Vita audio output priority: requested=64 result=0x%08x\n",unsigned(priorityResult));
- uint64_t previousMix=0;
+ uint64_t previousMix=0,lastDuration=0;
+ // 1.3.2: per-thread state for the mixer guard hook (VitaMixerGuard.h).
+ alignas(8) unsigned char guardState[32]={};
  const uint64_t period=uint64_t(data->samples)*1000000/48000;
  RBX::VitaWorkerAffinity affinity;
  const SceUID current=sceKernelGetThreadId();
@@ -76,9 +78,13 @@ static int vitaOutput(SceSize,void* args) {
    if(blocks && data->port>=0 && sceAudioOutGetRestSample(data->port)==0)RBX::vitaAudioDrainedBlocks().fetch_add(1,std::memory_order_relaxed);
   }
   previousMix=mixStart;
+  // Bound each voice's resampling step and shed voices while blocks overrun,
+  // so one mix can never hold SoLoud's lock for seconds.
+  if(auto hook=RBX::vitaAudioBeforeMix().load(std::memory_order_acquire))hook(data->soloud,guardState,lastDuration,period);
   data->soloud->mixSigned16(pcm,data->samples);
   const uint64_t mixEnd=sceKernelGetProcessTimeWide();
   const uint64_t duration=mixEnd-mixStart;
+  lastDuration=duration;RBX::vitaAudioLastMixMicros().store(duration,std::memory_order_relaxed);
   auto& maximum=RBX::vitaAudioMaxMixMicros();uint64_t previous=maximum.load(std::memory_order_relaxed);
   while(previous<duration&&!maximum.compare_exchange_weak(previous,duration,std::memory_order_relaxed)){}
   if(duration>uint64_t(data->samples)*1000000/48000)RBX::vitaAudioMixOverruns().fetch_add(1,std::memory_order_relaxed);

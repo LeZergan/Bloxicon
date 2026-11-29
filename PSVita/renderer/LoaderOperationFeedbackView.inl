@@ -29,6 +29,7 @@ inline void drawOperationFeedback(const OperationUI::Dialog& dialog,
     uiTextEllipsized(24,108,message.title,Design::ink,32,912,true);
     uiText(24,168,message.line1,Design::muted,24,912);
     uiText(24,208,message.line2,Design::muted,24,912);
+    if(!message.code.empty())uiText(24,256,"Error code "+message.code,Design::muted,18,912);
 
     const unsigned count=dialog.actionCount();
     for (unsigned index=0;index<count;++index)

@@ -10,7 +10,7 @@ class LibraryArtwork
     struct Entry {
         LoaderFileTexture image;
         PlaceArtworkRequest request;
-        std::string placePath, imagePath, fullTitle,titleQuery;
+        std::string placePath, imagePath, fullTitle,titleQuery,sizeLabel;
         GameCardText text;
         bool attempted=false, available=false, decoding=false, favorite=false, recent=false;
         uint64_t used=0;
@@ -34,6 +34,16 @@ class LibraryArtwork
         if (readInstallMetadata(entry.placePath, archive)) {
             const std::string cached=thumbnailCachePath(archive.item);
             if (!cached.empty() && validCachedPng(cached)) entry.imagePath=cached;
+        }
+        // Same cache-only fallback as Home: server-joined copies have no
+        // install metadata but do carry the hosted place's public artwork.
+        if (entry.imagePath.empty()) {
+            PlaceRuntimeIdentity identity;
+            PublicPlaceMetadata metadata;
+            if (readPlaceRuntimeIdentity(entry.placePath, identity) &&
+                readPublicPlaceMetadata(entry.placePath, identity, metadata) &&
+                !metadata.thumbnailPath.empty() && validCachedPng(metadata.thumbnailPath))
+                entry.imagePath = metadata.thumbnailPath;
         }
         entry.available=!entry.imagePath.empty() && entry.image.loadAsync(entry.imagePath);
         entry.decoding=!entry.imagePath.empty() && !entry.image.asyncResolved();
@@ -81,11 +91,31 @@ public:
                     entry.image.reset();entry.imagePath.clear();entry.request.reset();
                     entry.attempted=entry.available=entry.decoding=false;
                     entry.placePath=place.path;
+                    // Read once per slot assignment, not every frame.
+                    {SceIoStat stat={};entry.sizeLabel=sceIoGetstat(place.path.c_str(),&stat)>=0?placeSizeText(static_cast<unsigned long long>(stat.st_size)):std::string();}
                     entry.used=generation;
                 }
                 Entry& entry=entries[next[slot]];
                 entry.fullTitle=loaderDisplayText(detailTitle(place.name));
-                entry.titleQuery=detailTitle(place.name);entry.text=gameCardText(place.name,"");
+                entry.titleQuery=detailTitle(place.name);
+                // Two installed copies can share a title (an archive install and a
+                // server-join download). Name the source so the cards differ.
+                std::string cardDetail=entry.sizeLabel;
+                if(place.source=="YOUR FILES")cardDetail=cardDetail.empty()?"Your file":cardDetail+"  /  Your file";
+                for(size_t other=0;other<local.size();++other)
+                    if(&local[other]!=&place&&local[other].name==place.name){
+                        // Server joins store under places/<16 hex fingerprint>/;
+                        // archive installs use places/<name>-<key>/.
+                        const size_t slash=place.path.find_last_of('/');
+                        const size_t parent=slash==std::string::npos?std::string::npos:place.path.find_last_of('/',slash-1);
+                        const std::string folder=parent==std::string::npos?std::string():place.path.substr(parent+1,slash-parent-1);
+                        const bool serverCopy=folder.size()==16&&folder.find_first_not_of("0123456789abcdef")==std::string::npos;
+                        const std::string origin=place.source!="MY LEVELS"?installedSourceLabel(place.source):
+                            serverCopy?"Server copy":"Archive install";
+                        cardDetail=cardDetail.empty()?origin:cardDetail+"  /  "+origin;
+                        break;
+                    }
+                entry.text=gameCardText(place.name,cardDetail);
                 entry.favorite=nameListContains(favorites,place.name);entry.recent=nameListContains(recents,place.name);
             }
             visible=next;
@@ -123,7 +153,8 @@ public:
         const auto i=visible[slot];if(i==Home::noPlace)return;Entry& entry=entries[i];
         const char* badge=entry.favorite?"Favorite":entry.recent?"Recent":"";
         drawGameCard(slot,entry.text,entry.image,entry.imagePath,entry.available,focused,
-            badge,entry.favorite?Design::header:0x087a48);
+            badge,entry.favorite?Design::header:0x087a48,CardBadge::Status,
+            entry.decoding||!entry.attempted||entry.request.busy());
     }
 };
 

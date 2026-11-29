@@ -6,13 +6,16 @@
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
 #include "network/OfflineAvatar.h"
+#include "network/OfflineAvatarUpload.h"
 #include "AvatarEditorBackend.h"
 #include "AvatarEditQueue.h"
 #include "AvatarCatalogSnapshot.h"
 #include "AvatarCatalogMerge.h"
 #include "AvatarPreviewCamera.h"
+#include "AvatarLimbMix.h"
 #include "AvatarRuntime.h"
 #include "AvatarServerCatalogue.h"
+#include "AvatarGameplayRefresh.h"
 #include "AvatarIdle.h"
 #include "AvatarFrameStats.h"
 #include "AvatarLoadGuard.h"
@@ -68,15 +71,25 @@ public:
     void discardStage() { std::remove((path_+".tmp").c_str()); }
 };
 #endif
+inline void composeLimbs(VerifiedOutfit& result,const LimbMix& mix,const Catalog& catalog,bool testing,
+    const std::string& root,const std::atomic<bool>& cancelled,const OutfitBlobReader& remote)
+{
+    // A chosen limb that is no longer usable falls back to the plain outfit.
+    if(!result.success||mix.empty())return;
+    std::string error;VerifiedOutfit mixed=result;
+    if(applyLimbMix(mixed,mix,catalog,testing,root,cancelled,remote,error))result=std::move(mixed);
+    else std::fprintf(stderr,"Vita Avatar limb mix skipped: %.160s\n",error.c_str());
+}
 inline VerifiedOutfit verifyPreviewEdit(const Catalog& catalog,const Profile& effective,const Profile& delta,
     bool localOnly,bool checkWire,bool testing,const std::string& root,const std::atomic<bool>& cancelled,
-    const OutfitBlobReader& remote = {})
+    const OutfitBlobReader& remote = {},const LimbMix& mix = LimbMix())
 {
     if(localOnly&&!checkWire){VerifiedOutfit result;result.profile=effective;result.success=true;return result;}
     // A server receives the whole outfit, including unchanged clothing and
     // accessories. Check its real encoder before any visible change or save.
     auto result=verifyOutfit(catalog,checkWire?effective:delta,testing,root,cancelled,remote);
     result.profile=effective;
+    composeLimbs(result,mix,catalog,testing,root,cancelled,remote);
     if(result.success&&checkWire)try {RBX::Network::makeOfflineAvatarWire(result);}
     catch(const std::exception& failure) {
         result.success=false;
@@ -137,9 +150,11 @@ class NativeEditor : public EditorBackend
     VitaBrowser::LoaderAsyncTask<VerifiedOutfit> work_;
     std::vector<RBX::Graphics::CullableSceneNode*> boundsNodes_;
     bool testing_=false, readOnly_=false, bound_=false, frameBegun_=false;
+    LimbMix limbMix_;
     unsigned frame_=0, boundsRefresh_=0;
     bool appearanceReady_=false, diagnostics_=false,previewFailed_=false;
     bool previewAssetsPending_=true;
+    bool textureWarning_=false; // set by the texture deadline; cleared once textures settle
     LoadGuard loadGuard_;
     double lockMs_=0,prepareMs_=0,performMs_=0,drawMs_=0;
     unsigned timedFrames_=0;
@@ -258,10 +273,11 @@ class NativeEditor : public EditorBackend
         const auto scheduler=localOnly ? std::function<bool(std::function<void()>)>([](std::function<void()> job){job();return true;}) :
             std::function<bool(std::function<void()>)>(scheduleAvatarWork);
         const auto remote=serverOutfitReader();
-        const bool scheduled=work_.start(scheduler,[index,effective,verify,root,test,localOnly,checkWire,remote](const std::atomic<bool>& cancelled) {
-            return verifyPreviewEdit(*index,effective,verify,localOnly,checkWire,test,root,cancelled,remote);
+        const LimbMix mix=limbMix_;
+        const bool scheduled=work_.start(scheduler,[index,effective,verify,root,test,localOnly,checkWire,remote,mix](const std::atomic<bool>& cancelled) {
+            return verifyPreviewEdit(*index,effective,verify,localOnly,checkWire,test,root,cancelled,remote,mix);
         });
-        loadGuard_.begin(sceKernelGetSystemTimeWide());
+        loadGuard_.begin(sceKernelGetSystemTimeWide(),limbMix_.empty()?15000000ULL:30000000ULL);
         if(!scheduled)
         {
             edits_.reject();
@@ -289,8 +305,9 @@ public:
     {
         if(dataModel_) return true;
         testing_=false;diagnostics_=diagnosticSetting_&&diagnosticSetting_();
+        limbMix_=readLimbMix();
         status_.clear(); exitMessage_.clear(); feedback_=Feedback::Ready; readOnly_=false; frame_=0; boundsRefresh_=4;
-        previewFailed_=false;
+        previewFailed_=false;textureWarning_=false;
         history_.clear();outfitSaving_=false;
         for(unsigned slot=0;slot<6;++slot) {
             VitaBrowser::recoverAtomicTarget(outfitPath(slot));
@@ -444,6 +461,17 @@ public:
         return queue(candidate,true);
     }
     bool testing() const override { return testing_; }
+    const LimbMix* limbMix() const override { return &limbMix_; }
+    bool setLimbMix(const LimbMix& mix) override {
+        if(!dataModel_||busy()||readOnly_||previewFailed_)return false;
+        // Choosing the same part again retries after a failed or timed-out load.
+        if(mix==limbMix_&&feedback_!=Feedback::Error)return true;
+        if(mix!=limbMix_){
+            if(!writeLimbMix(mix)){status_="Could not save your body parts. Previous parts were kept.";feedback_=Feedback::Error;return false;}
+            limbMix_=mix;
+        }
+        return queue(selection(),false);
+    }
     bool busy() const override { return edits_.busy() || saves_.busy() || outfitSaving_; }
     bool canUndo() const override { return dataModel_&&!previewFailed_&&!busy()&&!readOnly_&&history_.canUndo(); }
     bool canRedo() const override { return dataModel_&&!previewFailed_&&!busy()&&!readOnly_&&history_.canRedo(); }
@@ -648,9 +676,15 @@ public:
             const auto textureState=loadGuard_.textures(pending,sceKernelGetSystemTimeWide());
             previewAssetsPending_=busy() || textureState==LoadGuard::Loading;
             if(textureState==LoadGuard::Incomplete && feedback_!=Feedback::Error && feedback_!=Feedback::Warning) {
-                status_="Some preview textures did not finish loading. You can keep editing or reopen Avatar to retry.";
+                status_="Some preview textures are still loading. Keep editing; the preview updates when they arrive.";
                 feedback_=Feedback::Warning;
+                textureWarning_=true;
                 std::fprintf(stderr,"Vita Avatar preview texture deadline reached; animated rig remains visible\n");
+            }
+            // Late textures still land in the preview: retire the warning they caused.
+            if(textureState==LoadGuard::Ready && textureWarning_) {
+                textureWarning_=false;
+                if(feedback_==Feedback::Warning) { status_.clear(); feedback_=Feedback::Ready; }
             }
             ++frame_;
             return static_cast<RBX::Graphics::TextureGL*>(color_.get())->getId();
@@ -680,14 +714,68 @@ class GameplayAppearance
     VitaBrowser::LoaderAsyncTask<VerifiedOutfit> task_;
     bool enabled_=false, configured_=false, testing_=false, pending_=false;
     bool fallbackColors_=false, fallbackAfterAppearance_=false;
-    bool refresh_=false;
-    uint64_t retryAfter_=0;
+    GameplayRefresh refresh_;
+    // The server deduplicates byte-identical outfit payloads and admits a
+    // different one per player only every 10 s, silently dropping the rest.
+    // Serialized referents differ on every encode, so keep the last wire for
+    // reuse and hold a changed outfit until the admit window has passed.
+    static constexpr uint64_t kServerAdmitUs=11000000ULL;
+    std::string lastWire_, heldWire_;
+    Profile lastProfile_, heldProfile_;
+    // The saved (pre-limb-mix) profile behind each wire. A per-limb mix gives
+    // the submitted profile a derived package id, so respawn reuse compares
+    // the saved profile instead (it never matched with a mix before).
+    Profile pendingSource_, lastSource_, heldSource_;
+    std::shared_ptr<const Catalog> lastCatalog_, heldCatalog_;
+    uint64_t lastSubmitAt_=0;
+    unsigned heldComponents_=0;
+    // Verification started before the first character exists. The server
+    // keeps an outfit that arrives before spawn and applies it on spawn, so
+    // the first character no longer appears with the default look.
+    bool earlyPending_=false, earlyTried_=false;
+    static bool placeMayAllowAvatar(RBX::Network::Player* player) {
+        if(!player || !player->getCanLoadCharacterAppearance()) return false;
+        auto starter=RBX::ServiceProvider::find<RBX::StarterPlayerService>(player);
+        return !(starter && (!starter->getLoadCharacterAppearance() || starter->findFirstChildByName("StarterCharacter")));
+    }
+    bool resolveEffective(Profile& effective) const {
+        effective=saved_;
+        return !(saved_.enabled && (!catalog_ || !resolveGameplayProfile(saved_,*catalog_,testing_,effective)));
+    }
+    bool launchVerify(const Profile& effective) {
+        auto index=catalog_;const bool test=testing_;const auto remote=serverOutfitReader();const LimbMix mix=readLimbMix();
+        pendingSource_=effective;
+        pending_=task_.start(scheduleAvatarWork,[index,effective,test,remote,mix](const std::atomic<bool>& cancelled) {
+            if(!effective.enabled){VerifiedOutfit result;result.profile=effective;result.success=true;return result;}
+            auto result=verifyOutfit(*index,effective,test,dataRoot(),cancelled,remote);
+            composeLimbs(result,mix,*index,test,dataRoot(),cancelled,remote);
+            return result;
+        });
+        return pending_;
+    }
+    bool submitWire(RBX::Network::Player* player,const std::string& wire,const Profile& profile,const Profile& source,
+                    const std::shared_ptr<const Catalog>& catalog,unsigned components)
+    {
+        if(!RBX::Network::submitOfflineAvatar(player,wire))return false;
+        if(wire!=lastWire_)lastSubmitAt_=sceKernelGetSystemTimeWide();
+        lastWire_=wire;lastProfile_=profile;lastSource_=source;lastCatalog_=catalog;
+        std::fprintf(stderr,"Vita Avatar gameplay submitted %u components (%u bytes)\n",components,unsigned(wire.size()));
+        return true;
+    }
 public:
-    GameplayAppearance()
+    // The account sync can rewrite profile.v1 right after the app starts; a
+    // game joined in that window used to read nothing and stay in the default
+    // look for the whole session. step() retries until a valid profile exists.
+    bool profileLoaded_=false;
+    unsigned profileRetries_=0;
+    uint64_t nextProfileRetry_=0;
+    void loadSaved()
     {
         std::string bytes,error;
+        VitaBrowser::recoverAtomicTarget(profilePath());
         if(!readBounded(profilePath(),kMaxProfileBytes,bytes,true) || bytes.empty() ||
             parseProfile(bytes,saved_,error)!=ProfileRead::Valid) return;
+        profileLoaded_=true;
         configured_=true;
         if(!saved_.enabled) return;
 
@@ -701,8 +789,11 @@ public:
         }
         enabled_=true;
     }
+public:
+    GameplayAppearance() { loadSaved(); }
     bool enabled() const { return enabled_; }
     bool configured() const { return configured_; }
+    void tickCatalogue() { if(saved_.enabled)serverCatalogue().tick(); }
     // The main/render thread receives this outside the DataModel lease. Only
     // immutable profile/catalogue data changes here; step commits appearance
     // through the same verified local/network path under the existing lease.
@@ -710,20 +801,36 @@ public:
     {
         Profile candidate;std::string error;
         if(parseProfile(bytes,candidate,error)!=ProfileRead::Valid)return false;
-        if(candidate==saved_ && (enabled_||!candidate.enabled))return true;
+        const bool catalogueChanged=refreshGameplayCatalogue(serverCatalogue().current(),catalog_,refresh_);
+        if(candidate==saved_ && (enabled_||!candidate.enabled) && !catalogueChanged)return true;
         if(candidate.enabled&&!catalog_){
 
             if(!loadServerWardrobe(catalog_,error))return false;
         }
-        if(!VitaAccount::write(profilePath(),encodeProfile(candidate)))return false;
+        if(candidate!=saved_ && !VitaAccount::write(profilePath(),encodeProfile(candidate)))return false;
+        if(!enabled_)observed_.reset();
         saved_=std::move(candidate);configured_=enabled_=true;fallbackColors_=false;
-        refresh_=true;retryAfter_=0;
+        refresh_.request();
         std::fprintf(stderr,"Vita Avatar queued live account outfit\n");
         return true;
     }
     void step(RBX::Network::Player* player)
     {
+        // Hash-first outfit upload: send the delta or the timeout fallback.
+        RBX::Network::pumpOfflineAvatarUpload();
         if(!player) return;
+        if(!profileLoaded_ && profileRetries_<30 && sceKernelGetSystemTimeWide()>=nextProfileRetry_) {
+            nextProfileRetry_=sceKernelGetSystemTimeWide()+2000000ULL;++profileRetries_;
+            loadSaved();
+            if(profileLoaded_) { refresh_.request(); std::fprintf(stderr,"Vita Avatar saved outfit read on retry %u\n",profileRetries_); }
+        }
+        // Catalogue publication happens on the main thread before this lease.
+        // Taking its immutable snapshot performs no disk or network work here.
+        if(saved_.enabled && refreshGameplayCatalogue(serverCatalogue().current(),catalog_,refresh_)) {
+            task_.cancel();pending_=false;
+            if(!enabled_)observed_.reset();
+            configured_=enabled_=true;fallbackColors_=false;
+        }
         if(!enabled_)
         {
             if(!fallbackColors_ || !gameAllowsAvatar(player)) return;
@@ -751,57 +858,110 @@ public:
         auto character=RBX::Instance::fastSharedDynamicCast<RBX::ModelInstance>(shared_from(player->getCharacter()));
         auto previous=observed_.lock();
         const bool changedCharacter=character!=previous;
-        if(changedCharacter || (refresh_&&sceKernelGetSystemTimeWide()>=retryAfter_))
+        // Network clients only: a local (solo/listen-host) server applies an
+        // outfit immediately and needs the character to exist.
+        if(!character && !earlyTried_ && !pending_ && saved_.enabled && placeMayAllowAvatar(player) &&
+           RBX::Network::Players::clientIsPresent(player)) {
+            earlyTried_=true;
+            Profile effective;
+            if(resolveEffective(effective) && launchVerify(effective)) {
+                earlyPending_=true;
+                std::fprintf(stderr,"Vita Avatar verifying the saved outfit before spawn\n");
+            }
+        }
+        if(earlyPending_ && pending_ && changedCharacter && character) {
+            // Spawned while the early verification is still running: keep it.
+            observed_=character;appearance_.clear();
+            if(!gameAllowsAvatar(player)){task_.cancel();pending_=false;earlyPending_=false;}
+            else appearance_.bind(character);
+        }
+        else if(changedCharacter && character && !lastWire_.empty() && gameAllowsAvatar(player)) {
+            // Respawn: the server already holds this exact outfit. Resend the
+            // cached bytes (deduplicated by the server) without re-verifying.
+            Profile effective;
+            if(resolveEffective(effective) && effective==lastSource_ && catalog_==lastCatalog_) {
+                task_.cancel();pending_=false;heldWire_.clear();earlyPending_=false;
+                observed_=character;appearance_.clear();appearance_.bind(character);
+                submitWire(player,lastWire_,lastProfile_,lastSource_,lastCatalog_,0);
+                return;
+            }
+        }
+        if(!(earlyPending_ && pending_) && (changedCharacter || refresh_.ready(sceKernelGetSystemTimeWide())))
         {
-            task_.cancel(); pending_=false;
+            task_.cancel(); pending_=false; heldWire_.clear();
             if(changedCharacter){appearance_.clear();observed_=character;}
             if(!character || !gameAllowsAvatar(player))
-            { refresh_=true;retryAfter_=sceKernelGetSystemTimeWide()+1000000;if(character) std::fprintf(stderr,"Vita Avatar respects place-owned character appearance\n");return; }
+            { refresh_.defer(sceKernelGetSystemTimeWide());if(character) std::fprintf(stderr,"Vita Avatar respects place-owned character appearance\n");return; }
             if(changedCharacter)appearance_.bind(character);
             auto index=catalog_;
-            const Profile effective=saved_.enabled?resolveProfile(saved_,*index,testing_).appearance:saved_;
+            Profile effective=saved_;
+            if(saved_.enabled && (!index || !resolveGameplayProfile(saved_,*index,testing_,effective))) {
+                // Keep the saved full outfit pending. An early offline index
+                // must not become a successful empty/noob avatar submission.
+                refresh_.defer(sceKernelGetSystemTimeWide());
+                std::fprintf(stderr,"Vita Avatar waiting for the saved outfit catalogue\n");
+                return;
+            }
             const bool test=testing_;
             const auto remote=serverOutfitReader();
-            pending_=task_.start(scheduleAvatarWork,[index,effective,test,remote](const std::atomic<bool>& cancelled) {
+            const LimbMix mix=readLimbMix();
+            pendingSource_=effective;
+            pending_=task_.start(scheduleAvatarWork,[index,effective,test,remote,mix](const std::atomic<bool>& cancelled) {
                 if(!effective.enabled){VerifiedOutfit result;result.profile=effective;result.success=true;return result;}
-                return verifyOutfit(*index,effective,test,dataRoot(),cancelled,remote);
+                auto result=verifyOutfit(*index,effective,test,dataRoot(),cancelled,remote);
+                composeLimbs(result,mix,*index,test,dataRoot(),cancelled,remote);
+                return result;
             });
-            refresh_=!pending_;retryAfter_=sceKernelGetSystemTimeWide()+1000000;
+            if(pending_)refresh_.launched();else refresh_.defer(sceKernelGetSystemTimeWide());
         }
-        if(!pending_ || !character) return;
+        if(!heldWire_.empty() && character && gameAllowsAvatar(player) &&
+           sceKernelGetSystemTimeWide()>=lastSubmitAt_+kServerAdmitUs) {
+            const std::string wire=std::move(heldWire_);heldWire_.clear();
+            if(!submitWire(player,wire,heldProfile_,heldSource_,heldCatalog_,heldComponents_)) {
+                std::fprintf(stderr,"Vita Avatar network submission was declined; retrying the saved outfit\n");
+                refresh_.defer(sceKernelGetSystemTimeWide());
+            }
+        }
+        if(!pending_ || (!character && !earlyPending_)) return;
         VerifiedOutfit result;
         std::string error;
         const auto state=task_.poll(result,error);
         if(state==VitaBrowser::LoaderAsyncTask<VerifiedOutfit>::Pending) return;
         pending_=false;
-        if(state==VitaBrowser::LoaderAsyncTask<VerifiedOutfit>::Ready && result.success && gameAllowsAvatar(player))
+        const bool early=earlyPending_;earlyPending_=false;
+        const bool allowed=character?gameAllowsAvatar(player):(early&&placeMayAllowAvatar(player));
+        if(state==VitaBrowser::LoaderAsyncTask<VerifiedOutfit>::Ready && result.success && allowed)
         {
             try {
-                const std::string wire=RBX::Network::makeOfflineAvatarWire(result);
-                if(RBX::Network::submitOfflineAvatar(player,wire))
-                    std::fprintf(stderr,"Vita Avatar gameplay submitted %u components (%u bytes)\n",unsigned(result.models.size()),unsigned(wire.size()));
+                const auto index=catalog_;
+                const unsigned components=unsigned(result.models.size());
+                // Same outfit and catalogue: resend the exact bytes the
+                // server already holds so its duplicate check accepts them.
+                const bool same=!lastWire_.empty() && result.profile==lastProfile_ && index==lastCatalog_;
+                const std::string wire=same?lastWire_:RBX::Network::makeOfflineAvatarWire(result);
+                const uint64_t now=sceKernelGetSystemTimeWide();
+                if(!same && lastSubmitAt_ && now<lastSubmitAt_+kServerAdmitUs) {
+                    heldWire_=wire;heldProfile_=result.profile;heldSource_=pendingSource_;heldCatalog_=index;heldComponents_=components;
+                    std::fprintf(stderr,"Vita Avatar holding the changed outfit for the server admit window\n");
+                }
+                else if(submitWire(player,wire,result.profile,pendingSource_,index,components)) {}
                 else
                 {
                     std::fprintf(stderr,"Vita Avatar network submission was declined; applying the verified outfit locally\n");
                     if(!appearance_.apply(result,error))
                         std::fprintf(stderr,"Vita Avatar local fallback failed: %.200s\n",error.c_str());
+                    refresh_.defer(sceKernelGetSystemTimeWide());
                 }
             } catch(const std::exception& exception) {
                 std::fprintf(stderr,"Vita Avatar network submission failed: %.200s\n",exception.what());
                 if(appearance_.apply(result,error)) std::fprintf(stderr,"Vita Avatar local appearance applied\n");
+                refresh_.defer(sceKernelGetSystemTimeWide());
             }
         }
         else
         {
-            std::fprintf(stderr,"Vita Avatar gameplay kept original items: %.200s\n",result.error.c_str());
-            if(saved_.customColors)
-            {
-                enabled_=false;
-                fallbackColors_=true;
-                observed_.reset();
-                fallbackAfterAppearance_=false;
-                step(player);
-            }
+            std::fprintf(stderr,"Vita Avatar gameplay will retry the saved outfit: %.200s\n",result.error.c_str());
+            refresh_.defer(sceKernelGetSystemTimeWide());
         }
     }
 };

@@ -14,12 +14,16 @@
 #include <cerrno>
 #endif
 #include "network/OfflineAvatar.h"
+#include "network/OfflineAvatarUpload.h"
 #if defined(RBX_HEADLESS_SERVER)
 #include "network/HeadlessCapacity.h"
 #endif
 #include "Client.h"
 #include "Server.h"
+#include "ServerReplicator.h"
 #include "ConcurrentRakPeer.h"
+#include <map>
+#include <set>
 #include "PacketIds.h"
 #include "util/OfflineAvatarCache.h"
 #include "v8datamodel/StarterPlayerService.h"
@@ -165,11 +169,56 @@ VerifiedOutfit validateOutfit(const WireOutfit& wire) {
     }
     result.success=true;return result;
 }
+// Released clients re-encode the same outfit with fresh XML referents each time,
+// so identical outfits never match byte-for-byte. Compare content instead: the
+// verified asset hashes plus every model with referent identities removed.
+std::string withoutReferents(const std::string& xml) {
+    std::string out;out.reserve(xml.size());size_t at=0;
+    while(at<xml.size()) {
+        const size_t attr=xml.find(" referent=\"",at),ref=xml.find("<Ref name=\"",at);
+        const size_t next=std::min(attr,ref);
+        if(next==std::string::npos){out.append(xml,at,std::string::npos);break;}
+        out.append(xml,at,next-at);
+        if(next==attr) {
+            const size_t close=xml.find('"',attr+11);if(close==std::string::npos){out.append(xml,next,std::string::npos);break;}
+            at=close+1;
+        } else {
+            const size_t open=xml.find('>',ref),close=open==std::string::npos?open:xml.find("</Ref>",open);
+            if(close==std::string::npos){out.append(xml,next,std::string::npos);break;}
+            out.append(xml,ref,open+1-ref);at=close;   // keep the property name, drop the referent value
+        }
+    }
+    return out;
+}
+std::string canonicalOutfit(const WireOutfit& wire) {
+    std::string key;
+    for(const auto& asset:wire.assets){key+=asset.first;key+='\n';}
+    for(const auto& model:wire.models){
+        key+=model.first;key+='\n';
+        const auto category=wire.categories.find(model.first);
+        key+=std::to_string(category==wire.categories.end()?-1:int(category->second));key+='\n';
+        key+=withoutReferents(model.second);key+='\n';
+    }
+    return sha256(key);
+}
+// A changed outfit inside the per-player admission window is kept (newest wins)
+// and applied once the window passes, instead of being silently discarded.
+struct QueuedAvatar {boost::weak_ptr<Player> player;std::string payload;std::chrono::steady_clock::time_point due;};
+std::mutex queuedMutex;
+std::vector<QueuedAvatar> queuedAvatars;
 struct AvatarState {
-    boost::weak_ptr<Player> player;boost::weak_ptr<ModelInstance> character;VerifiedOutfit outfit;Appearance appearance;std::string wire;
+    boost::weak_ptr<Player> player;boost::weak_ptr<ModelInstance> character;VerifiedOutfit outfit;Appearance appearance;std::string wire,canonical;
     rbx::signals::scoped_connection characterAdded,appearanceLoaded;
+    bool reportedPlaceOwned=false;
     void apply() {
-        auto owner=player.lock();if(!owner || !gameAllowsAvatar(owner.get()))return;
+        auto owner=player.lock();if(!owner)return;
+        if(!gameAllowsAvatar(owner.get())) {
+            if(owner->getCharacter() && !reportedPlaceOwned) {
+                reportedPlaceOwned=true;
+                std::fprintf(stderr,"Offline avatar not applied: this place controls character appearance\n");
+            }
+            return;
+        }
         auto current=Instance::fastSharedDynamicCast<ModelInstance>(shared_from(owner->getCharacter()));
         if(current!=character.lock()) {appearance.bind(current);character=current;}
         std::string error;if(!appearance.apply(outfit,error))throw std::runtime_error(error);
@@ -198,9 +247,12 @@ bool admit(Player* player) {
     attempts.push_back({shared_from(player),now});return true;
 }
 void prune() { states.erase(std::remove_if(states.begin(),states.end(),[](const boost::shared_ptr<AvatarState>& state){return state->player.expired();}),states.end()); }
-void send(Server* server,const RakNet::SystemAddress& target,const std::string& payload,bool broadcast) {
-    if(!server || !server->rakPeer)return;
-    WireOutfit source;if(!decodeWire(payload,source))return;
+// Asset hashes each connection has already been sent this session. Avatar
+// assets are content-addressed and cached by every receiver, so a joiner or an
+// outfit change only needs the blobs that connection does not have yet.
+std::map<RakNet::SystemAddress,std::set<std::string>> sentAssets;
+void sendTo(Server* server,const RakNet::SystemAddress& target,const WireOutfit& source) {
+    auto& sent=sentAssets[target];
     WireOutfit batch;size_t batchBytes=0;
     auto publish=[&] {
         if(batch.assets.empty())return;
@@ -211,15 +263,29 @@ void send(Server* server,const RakNet::SystemAddress& target,const std::string& 
         // whole verified blobs in smaller packets rather than resending the
         // multi-megabyte submission and exceeding their older split limit.
         // Same ordered stream as appearance instances: assets precede URLs.
-        server->rakPeer->Send(packet,LOW_PRIORITY,RELIABLE_ORDERED,DATA_CHANNEL,target,broadcast);
+        server->rakPeer->Send(packet,LOW_PRIORITY,RELIABLE_ORDERED,DATA_CHANNEL,target,false);
         batch.assets.clear();batchBytes=0;
     };
     for(const auto& asset:source.assets) {
+        if(!sent.insert(asset.first).second)continue;   // this connection already has it
         const auto bytes=asset.first.size()+asset.second.size()+8;
         if(batchBytes+bytes>256*1024)publish();
         batch.assets.insert(asset);batchBytes+=bytes;
     }
     publish();
+}
+void send(Server* server,const RakNet::SystemAddress& target,const std::string& payload,bool broadcast) {
+    if(!server || !server->rakPeer)return;
+    WireOutfit source;if(!decodeWire(payload,source))return;
+    if(!broadcast){sendTo(server,target,source);return;}
+    // Per connection instead of one broadcast, so nobody re-downloads blobs it has.
+    std::set<RakNet::SystemAddress> connected;
+    if(const auto& children=server->getChildren())
+        for(const auto& child:*children)
+            if(auto* peer=Instance::fastDynamicCast<ServerReplicator>(child.get()))connected.insert(peer->remotePlayerId);
+    for(auto it=sentAssets.begin();it!=sentAssets.end();)   // forget departed connections
+        it=connected.count(it->first)?std::next(it):sentAssets.erase(it);
+    for(const auto& address:connected)sendTo(server,address,source);
 }
 }
 std::string makeOfflineAvatarWire(const VitaAvatar::VerifiedOutfit& outfit) {
@@ -264,8 +330,20 @@ bool acceptOfflineAvatar(Player* player,const std::string& payload) {
     try {
         if(!player)return false;
         prune();for(const auto& existing:states)if(existing->player.lock().get()==player && existing->wire==payload)return true;
-        if(!admit(player))return false;
-        WireOutfit wire;if(!decodeWire(payload,wire))return false;
+        WireOutfit wire;if(!decodeWire(payload,wire)){std::fprintf(stderr,"Offline avatar rejected: payload could not be decoded\n");return false;}
+        const std::string canonical=canonicalOutfit(wire);
+        for(const auto& existing:states)if(existing->player.lock().get()==player && existing->canonical==canonical)return true;
+        if(!admit(player)) {
+            // Newer outfit inside the admission window: keep only the newest one per
+            // player and apply it when the window has passed.
+            std::lock_guard<std::mutex> lock(queuedMutex);
+            const auto due=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+            for(auto& queued:queuedAvatars)if(queued.player.lock().get()==player){queued.payload=payload;queued.due=due;
+                std::fprintf(stderr,"Offline avatar queued: newer outfit replaces the queued one\n");return true;}
+            if(queuedAvatars.size()>=32)return false;
+            queuedAvatars.push_back({shared_from(player),payload,due});
+            std::fprintf(stderr,"Offline avatar queued: newer outfit inside the admission window\n");return true;
+        }
         VerifiedOutfit outfit=validateOutfit(wire);cacheAssets(wire);prune();
         boost::shared_ptr<AvatarState> state;
         for(const auto& existing:states)if(existing->player.lock().get()==player){state=existing;break;}
@@ -276,7 +354,7 @@ bool acceptOfflineAvatar(Player* player,const std::string& payload) {
             state->characterAdded=player->characterAddedSignal.connect(apply);
             state->appearanceLoaded=player->CharacterAppearanceLoadedSignal.connect(apply);
         }
-        state->outfit=std::move(outfit);state->wire=payload;
+        state->outfit=std::move(outfit);state->wire=payload;state->canonical=canonical;
         Server* server=ServiceProvider::find<Server>(player);
         send(server,RakNet::UNASSIGNED_SYSTEM_ADDRESS,payload,true);
         state->apply();std::fprintf(stderr,"Offline avatar accepted: %u components, %u bytes\n",unsigned(wire.models.size()),unsigned(payload.size()));return true;
@@ -296,6 +374,26 @@ void releaseOfflineAvatar(Player* player) {
     attempts.erase(std::remove_if(attempts.begin(),attempts.end(),[player](const Attempt& attempt){
         auto owner=attempt.player.lock();return !owner || owner.get()==player;
     }),attempts.end());
+    std::lock_guard<std::mutex> lock(queuedMutex);
+    queuedAvatars.erase(std::remove_if(queuedAvatars.begin(),queuedAvatars.end(),[player](const QueuedAvatar& queued){
+        auto owner=queued.player.lock();return !owner || owner.get()==player;
+    }),queuedAvatars.end());
+}
+bool hasQueuedOfflineAvatars() {
+    std::lock_guard<std::mutex> lock(queuedMutex);return !queuedAvatars.empty();
+}
+void processQueuedOfflineAvatars() {
+    // Caller holds the DataModel write lock.
+    std::vector<QueuedAvatar> due;
+    {
+        std::lock_guard<std::mutex> lock(queuedMutex);
+        const auto now=std::chrono::steady_clock::now();
+        for(auto it=queuedAvatars.begin();it!=queuedAvatars.end();) {
+            if(it->player.expired()){it=queuedAvatars.erase(it);continue;}
+            if(it->due<=now){due.push_back(*it);it=queuedAvatars.erase(it);} else ++it;
+        }
+    }
+    for(const auto& queued:due)if(auto player=queued.player.lock())acceptOfflineAvatar(player.get(),queued.payload);
 }
 bool restoreOfflineAvatar(Player* player) {
     if(!gameAllowsAvatar(player))return false;
@@ -307,13 +405,27 @@ bool restoreOfflineAvatar(Player* player) {
     return false;
 }
 void sendOfflineAvatarAssets(Server* server,const RakNet::SystemAddress& target) {
+    // A (re)connecting address starts with an empty cache on our side; assets
+    // shared by several players' outfits are then sent to it only once.
+    sentAssets.erase(target);
     prune();for(const auto& state:states)if(auto player=state->player.lock())if(ServiceProvider::find<Server>(player.get())==server)send(server,target,state->wire,false);
 }
 bool deferOfflineAvatar(const ServerReplicator* connection,const std::string& payload) {
     if(!connection || payload.size()<16 || payload.size()>kMaxAvatarWire || payload.compare(0,8,"RBXAV001"))return false;
     std::lock_guard<std::mutex> lock(pendingMutex);
     const auto previous=pendingAvatars.find(connection);
-    if(previous!=pendingAvatars.end())return previous->second==payload;
+    if(previous!=pendingAvatars.end()) {
+        // The newest outfit sent while the player is still joining is the one to apply.
+        if(previous->second==payload)return true;
+        if(pendingAvatarBytes-previous->second.size()+payload.size()>
+#if defined(RBX_HEADLESS_SERVER)
+                static_cast<size_t>(headlessMaxPlayers())*kMaxAvatarWire
+#else
+                8*1024*1024
+#endif
+                )return false;
+        pendingAvatarBytes=pendingAvatarBytes-previous->second.size()+payload.size();previous->second=payload;return true;
+    }
     // Every admitted player may deliver its outfit before Player replication.
     // The old shared 8 MiB ceiling could discard valid concurrent large outfits
     // even though each one was below the protocol limit. Keep Linux staging
@@ -340,5 +452,43 @@ void releaseDeferredOfflineAvatar(const ServerReplicator* connection) {
     std::lock_guard<std::mutex> lock(pendingMutex);
     const auto entry=pendingAvatars.find(connection);if(entry==pendingAvatars.end())return;
     pendingAvatarBytes-=entry->second.size();pendingAvatars.erase(entry);
+}
+// Vita 1.2 hash-first outfit upload (see network/OfflineAvatarUpload.h).
+std::string offlineAvatarProbeReply(const unsigned char* data,size_t size) {
+    std::vector<std::string> hashes;
+    if(!parseAvatarHashList(data,size,hashes))return std::string();
+    std::vector<std::string> missing;
+    for(const auto& hash:hashes) {
+        const std::string path=OfflineAvatarCache::path(hash);
+        boost::system::error_code error;
+        if(path.empty() || !boost::filesystem::is_regular_file(path,error) || boost::filesystem::file_size(path,error)==0)
+            missing.push_back(hash);
+    }
+    std::string reply;appendAvatarHashList(reply,missing);
+    std::fprintf(stderr,"Offline avatar probe: %u of %u assets missing\n",unsigned(missing.size()),unsigned(hashes.size()));
+    return reply;
+}
+bool hydrateOfflineAvatarDelta(const unsigned char* data,size_t size,std::string& payload,std::string& missingReply) {
+    std::vector<std::string> omitted;
+    const size_t used=parseAvatarHashList(data,size,omitted);
+    if(!used || used>=size)return false;
+    VitaAvatar::WireOutfit wire;
+    if(!VitaAvatar::decodeWire(std::string(reinterpret_cast<const char*>(data+used),size-used),wire))return false;
+    std::vector<std::string> missing;
+    for(const auto& hash:omitted) {
+        // Only verified cache contents stand in for an omitted asset.
+        std::string bytes;const std::string path=OfflineAvatarCache::path(hash);
+        if(!path.empty() && VitaAvatar::readBounded(path,VitaAvatar::kMaxAvatarWire,bytes) && VitaAvatar::sha256(bytes)==hash)
+            wire.assets[hash]=std::move(bytes);
+        else missing.push_back(hash);
+    }
+    if(!missing.empty()) {
+        appendAvatarHashList(missingReply,missing);
+        std::fprintf(stderr,"Offline avatar delta: %u cached assets unavailable, asking again\n",unsigned(missing.size()));
+        return false;
+    }
+    payload=VitaAvatar::encodeWire(wire);
+    std::fprintf(stderr,"Offline avatar delta: %u bytes uploaded, %u assets from cache\n",unsigned(size),unsigned(omitted.size()));
+    return payload.size()<=VitaAvatar::kMaxAvatarWire;
 }
 } }

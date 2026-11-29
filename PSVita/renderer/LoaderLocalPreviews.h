@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
 #pragma once
 
+#include "util/VitaSha256.h"
 #include "LoaderDetailsNetwork.h"
 #include "LoaderPlaceData.h"
 #include "LocalPlacePreviewRaster.h"
@@ -62,8 +63,8 @@ inline Result build(const std::string& path,const std::atomic<bool>& cancel) {
     const auto bytes=readOriginal(path);
     if(cancel.load())return {};
     if(bytes.empty())return {{}, "Place exceeds preview limit"};
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    if(!SHA256(reinterpret_cast<const unsigned char*>(bytes.data()),bytes.size(),digest))return {};
+    unsigned char digest[RBX::VitaSha256::DigestBytes];
+    if(!RBX::VitaSha256::digest(bytes.data(),bytes.size(),digest))return {};
     static const char hex[]="0123456789abcdef";
     std::string hash;hash.reserve(sizeof(digest)*2);
     for(auto byte:digest){hash+=hex[byte>>4];hash+=hex[byte&15];}

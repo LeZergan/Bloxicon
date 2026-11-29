@@ -128,6 +128,18 @@ set_source_files_properties(${RBX_VITA_PHYSICS_HOT_SOURCES} PROPERTIES
 target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/App/script/LuaVMDummy.cpp")
 target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/PSVita/compat/LuaApiCompat.cpp")
 target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/App/script/CoreScript.cpp")
+# Bloxicon Vita top bar: both variants are generated from the stock Topbar.lua
+# and embedded in CoreScript.cpp (VitaTrustedCoreUi.h, RBX_VITA_TOPBAR_EMBED).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(RBX_TOPBAR_HEADER "${CMAKE_BINARY_DIR}/generated/VitaTopbarCoreUi.generated.h")
+add_custom_command(OUTPUT "${RBX_TOPBAR_HEADER}"
+    COMMAND Python3::Interpreter "${RBX_ROOT}/PSVita/renderer/tools/make_vita_topbar.py" --header "${RBX_TOPBAR_HEADER}"
+    DEPENDS "${RBX_ROOT}/PSVita/renderer/tools/make_vita_topbar.py" "${RBX_ROOT}/content/scripts/CoreScripts/Topbar.lua" "${RBX_ROOT}/content/scripts/CoreScripts/PurchasePromptScript2.lua"
+    COMMENT "Generating Bloxicon Vita top bar")
+target_sources(roblox2016_vita_scene PRIVATE "${RBX_TOPBAR_HEADER}")
+target_include_directories(roblox2016_vita_scene PRIVATE "${CMAKE_BINARY_DIR}/generated")
+set_source_files_properties("${RBX_ROOT}/App/script/CoreScript.cpp" PROPERTIES
+    COMPILE_DEFINITIONS RBX_VITA_TOPBAR_EMBED=1 OBJECT_DEPENDS "${RBX_TOPBAR_HEADER}")
 target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/PSVita/compat/ModernLuaLibraries.cpp")
 add_subdirectory("${RBX_ROOT}/PSVita/compat/luau" luau-syntax)
 target_link_libraries(roblox2016_vita_scene rbx_luau_syntax)
@@ -284,6 +296,15 @@ target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/Rendering/GfxRender/En
 target_sources(roblox2016_vita_scene PRIVATE "${RBX_ROOT}/Rendering/GfxCore/GL/GeometryGL.cpp")
 target_link_libraries(roblox2016_vita_scene SceIme_stub)
 target_link_libraries(roblox2016_vita_scene SceNetAdhocMatching_stub ScePspnetAdhoc_stub)
+# 1.3 full-source pipeline: pieces the stability relink (build_stability_candidate.py)
+# added by hand. Heap reserve (main.cpp), quiet-exit recorder (VitaFatalLog.h),
+# mallinfo cache (VitaMallinfoCache.h), thread sampler (VitaCpuCapture.cpp) and the
+# package promoter used by the in-app updater (VitaAutoInstall.h).
+target_sources(roblox2016_vita_scene PRIVATE VitaCpuCapture.cpp)
+target_link_options(roblox2016_vita_scene PRIVATE
+    -Wl,--wrap=_init_vita_heap -Wl,--wrap=abort -Wl,--wrap=exit -Wl,--wrap=mallinfo
+    -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=sceKernelDeleteThread -Wl,--no-keep-memory)
+target_link_libraries(roblox2016_vita_scene ScePromoterUtil_stub ScePower_stub)
 # A retail Razor experiment must use a separately built vitaGL archive. Keep
 # the verified SDK library untouched so the ordinary scene build is unchanged.
 set(RBX_RAZOR_VITAGL_ARCHIVE "" CACHE FILEPATH "Optional separate retail Razor vitaGL archive")
@@ -428,6 +449,21 @@ target_compile_definitions(roblox_lua_hot_vita PRIVATE RBX_PLATFORM_PSVITA=1 ROB
 target_compile_features(roblox_lua_hot_vita PRIVATE cxx_std_20)
 target_compile_options(roblox_lua_hot_vita PRIVATE -O3 -mfpu=neon -mtune=cortex-a9 -flto -ffunction-sections -fdata-sections)
 list(TRANSFORM RBX_LINK_LIBS REPLACE "^(.*/lib)?roblox_lua_vita(\\.a)?$" "roblox_lua_hot_vita")
+# 1.3: the released builds (r20..r66) linked the hardware-verified
+# libvitaGL-scene-admission.a ahead of the SDK vitaGL (it provides
+# legacy_pool_end for VitaImmediatePool.cpp and the scene-admission changes).
+# The shader cache ABI stays the SDK archive's hash, as before.
+set(RBX_VITAGL_SCENE_ARCHIVE "" CACHE FILEPATH "vitaGL scene-admission archive linked ahead of the SDK vitaGL")
+if(RBX_VITAGL_SCENE_ARCHIVE)
+    if(NOT EXISTS "${RBX_VITAGL_SCENE_ARCHIVE}")
+        message(FATAL_ERROR "vitaGL scene archive does not exist: ${RBX_VITAGL_SCENE_ARCHIVE}")
+    endif()
+    file(SHA256 "${RBX_VITAGL_SCENE_ARCHIVE}" RBX_VITAGL_SCENE_HASH)
+    if(NOT RBX_VITAGL_SCENE_HASH STREQUAL "b4c3a8d8b4fcb8c89e16ebf85909628721f5daae8077e9c1befdcd002e60139f")
+        message(FATAL_ERROR "vitaGL scene archive is not the released one: ${RBX_VITAGL_SCENE_HASH}")
+    endif()
+    list(TRANSFORM RBX_LINK_LIBS REPLACE "^vitaGL$" "${RBX_VITAGL_SCENE_ARCHIVE};vitaGL")
+endif()
 if(RBX_VITAGL_OVERRIDE_ARCHIVE)
     # Replace the SDK member inside the engine link group too. Otherwise later
     # engine references can extract unchecked SDK objects and mix two drivers.
@@ -520,35 +556,45 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/scene.sfo"
     DEPENDS "${CMAKE_CURRENT_LIST_FILE}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" VERBATIM)
 
-set(RBX_VITA_BRANDING "${RBX_ROOT}/PSVita/assets/branding")
-set(RBX_VITA_SITE_CONFIG "${RBX_ROOT}/PSVita/assets/site.json")
-if(NOT EXISTS "${RBX_VITA_SITE_CONFIG}")
-    set(RBX_VITA_SITE_CONFIG "${RBX_ROOT}/PSVita/assets/site.example.json")
-endif()
-set(RBX_VITA_LIVEAREA_FILES
-    icon0.png
-    pic0.png
-    livearea/contents/bg.png
-    livearea/contents/startup.png
-    livearea/contents/template.xml)
-set(RBX_VITA_PACKAGE_INPUTS
-    "${RBX_VITA_SITE_CONFIG}"
-    "${RBX_VITA_BRANDING}/bloxicon_logo.png")
-set(RBX_VITA_PACKAGE_ARGS
-    -a "${RBX_VITA_BRANDING}/bloxicon_logo.png=ui2016/bloxicon_logo.png"
-    -a "${RBX_VITA_SITE_CONFIG}=site.json")
-foreach(file IN LISTS RBX_VITA_LIVEAREA_FILES)
-    list(APPEND RBX_VITA_PACKAGE_INPUTS "${RBX_VITA_BRANDING}/sce_sys/${file}")
-    list(APPEND RBX_VITA_PACKAGE_ARGS -a "${RBX_VITA_BRANDING}/sce_sys/${file}=sce_sys/${file}")
-endforeach()
+set(RBX_VITA_UI_ASSETS
+    "${RBX_ROOT}/PSVita/assets/site.json"
+    "${RBX_ROOT}/PSVita/certs/cacert.pem"
+    "${RBX_ROOT}/PSVita/assets/branding/bloxicon_logo.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_game@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_game-ON@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_catalog@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_catalog-ON@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_character@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_character-ON@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_settings@2x.png"
+    "${RBX_ROOT}/Android/NativeShell/assets/html/img/icon_settings-ON@2x.png")
+set(RBX_VITA_LIVEAREA_ASSETS
+    "${RBX_ROOT}/PSVita/assets/branding/sce_sys/icon0.png"
+    "${RBX_ROOT}/PSVita/assets/branding/sce_sys/pic0.png"
+    "${RBX_ROOT}/PSVita/assets/branding/sce_sys/livearea/contents/bg.png"
+    "${RBX_ROOT}/PSVita/assets/branding/sce_sys/livearea/contents/startup.png"
+    "${RBX_ROOT}/PSVita/assets/branding/sce_sys/livearea/contents/template.xml")
+
+set(RBX_VITA_PACKAGE_UI_ARGS
+    # The early CPU boot screen must work before archives are mounted.
+    # Normal loader artwork, fonts, controller prompts and music live in packs.
+    -a ../PSVita/assets/branding/bloxicon_logo.png=ui2016/bloxicon_logo.png
+    -a ../PSVita/assets/site.json=site.json
+    -a ../PSVita/certs/cacert.pem=certs/cacert.pem)
+set(RBX_VITA_PACKAGE_LIVEAREA_ARGS
+    -a ../PSVita/assets/branding/sce_sys/icon0.png=sce_sys/icon0.png
+    -a ../PSVita/assets/branding/sce_sys/pic0.png=sce_sys/pic0.png
+    -a ../PSVita/assets/branding/sce_sys/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png
+    -a ../PSVita/assets/branding/sce_sys/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png
+    -a ../PSVita/assets/branding/sce_sys/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml)
 
 # App updates contain code and the small title/UI resources only.
 # Runtime data, avatar packs and place indexes deploy separately into ux0:data.
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/roblox2016_vita_scene.vpk"
     COMMAND "${VITASDK}/bin/vita-pack-vpk" -s scene.sfo -b roblox2016_vita_scene.self
-        ${RBX_VITA_PACKAGE_ARGS} roblox2016_vita_scene.vpk
+        ${RBX_VITA_PACKAGE_UI_ARGS} ${RBX_VITA_PACKAGE_LIVEAREA_ARGS} roblox2016_vita_scene.vpk
     DEPENDS roblox2016_vita_scene.self "${CMAKE_CURRENT_BINARY_DIR}/scene.sfo" "${CMAKE_CURRENT_LIST_FILE}"
-        ${RBX_VITA_PACKAGE_INPUTS}
+        ${RBX_VITA_UI_ASSETS} ${RBX_VITA_LIVEAREA_ASSETS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" VERBATIM)
 add_custom_target(roblox2016_vita_scene_vpk DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/roblox2016_vita_scene.vpk")
 # Preserve the old target name without building an oversized content VPK.

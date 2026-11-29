@@ -10,8 +10,10 @@
 #include "LoaderAsyncTask.h"
 #include "util/ThreadPool.h"
 #include <curl/curl.h>
+#include <ctime>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+#include "util/VitaSha256.h"
 #include <rapidjson/document.h>
 #include <rapidjson/writer.h>
 #include <rapidjson/stringbuffer.h>
@@ -53,7 +55,7 @@ inline std::string object(const char* key,const std::string& value){Doc d;d.SetO
 inline std::string randomKey(){unsigned char bytes[24];require(RAND_bytes(bytes,sizeof(bytes))==1,"Secure randomness is unavailable");const char* h="0123456789abcdef";std::string out;for(auto b:bytes){out+=h[b>>4];out+=h[b&15];}return out;}
 inline bool uuid(const std::string& value){if(value.size()!=36)return false;for(size_t i=0;i<value.size();++i)if(i==8||i==13||i==18||i==23){if(value[i]!='-')return false;}else if(!((value[i]>='0'&&value[i]<='9')||(value[i]>='a'&&value[i]<='f')))return false;return true;}
 inline bool token(const std::string& value){return value.size()==43&&std::all_of(value.begin(),value.end(),[](char c){return std::isalnum(static_cast<unsigned char>(c))||c=='_'||c=='-';});}
-inline std::string digest(const std::string& bytes){unsigned char out[32];SHA256(reinterpret_cast<const unsigned char*>(bytes.data()),bytes.size(),out);const char* h="0123456789abcdef";std::string result;for(auto b:out){result+=h[b>>4];result+=h[b&15];}return result;}
+inline std::string digest(const std::string& bytes){return RBX::VitaSha256::hexDigest(bytes.data(),bytes.size());}
 inline Doc configuration(){
     std::string bytes;const char* path="ux0:/data/Bloxicon/system/site.json";bool missing=false;
     require(read(path,4096,bytes,true,&missing),"Could not read the configured account service.");
@@ -143,14 +145,32 @@ inline Response transferResponse(const std::string& service,const char* route,co
     if(performed!=CURLE_OK) {
         require(!transfer.writeFailed,"Could not write avatar pack. Check free storage.");
         recordTransportFailure(curl,performed,route,cancel.load());
+        // Name the usual cause so a new player can fix it (Vita 1.2). A Vita
+        // with a wrong date fails every certificate check: no sign-in code,
+        // no catalogue and no game downloads, with nothing reaching the site.
+        if(performed==CURLE_PEER_FAILED_VERIFICATION||performed==CURLE_SSL_CONNECT_ERROR) {
+            const std::time_t now=std::time(nullptr);const std::tm* utc=std::gmtime(&now);
+            if(!utc||utc->tm_year+1900<2026)
+                throw NetworkError("Secure connection failed: the Vita's date is wrong. Set it in Settings > Date & Time, then retry.");
+            throw NetworkError("Secure connection failed. Check the Vita's date and time, then retry.");
+        }
+        if(performed==CURLE_COULDNT_RESOLVE_HOST)
+            throw NetworkError("Can't find the Bloxicon server. Check Wi-Fi (and DNS), then retry.");
+        if(performed==CURLE_COULDNT_CONNECT||performed==CURLE_OPERATION_TIMEDOUT)
+            throw NetworkError("Can't reach the Bloxicon server right now. Check Wi-Fi, then retry.");
         throw NetworkError("Connection interrupted. Retry, or continue offline.");
     }
+    recordTransportConnect(curl,route);
     long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
     return {std::move(transfer.bytes),status,transfer.retry};
 }
 inline Doc request(const std::string& service,const char* route,const std::string& body,const std::string& access,const std::atomic<bool>& cancel,const std::string& key="",bool post=false,size_t maximum=16384,long timeoutMs=20000L){
     require(maximum<=262144,"Account response limit exceeded");
     auto response=transferResponse(service,route,body,access,cancel,key,post,maximum,timeoutMs);
+    // A site restart answers 502/503/504 from the proxy with an HTML page for
+    // ~15 s. That is a transient outage (retry), not an invalid response.
+    if(response.status>=502&&response.status<=504&&(response.bytes.empty()||response.bytes[0]!='{'))
+        throw NetworkError("The Bloxicon server is restarting. Retrying shortly.");
     auto result=parse(response.bytes);
     if(response.status!=200){std::string code="account_unavailable",message="The account service could not complete this request.";if(result.HasMember("error")&&result["error"].IsObject()){code=field(result["error"],"code");message=field(result["error"],"message");}require(code.size()<=64&&message.size()<=300,"Invalid account error");throw ApiError(code,message,response.status,response.retry);}return result;
 }
@@ -267,6 +287,7 @@ public:
     // Called on the loader thread. HTTP never runs in this method or the renderer.
     void tick(const std::function<bool(const std::string&)>& apply={},bool canApply=true){
         tickEngineSocial();
+        if(RBX::Network::vitaTakeOnlineAuthSuspect())verifyOnline();
         auto now=sceKernelGetSystemTimeWide();
         const uint64_t avatarPoll=apply?5000000:15000000;
         if(rememberRequired&&connected()&&now>=rememberAfter){try{rememberSession(service,auth,sessionStore().epoch());rememberRequired=false;}catch(const std::exception& e){notice=e.what();rememberAfter=now+5000000;}}
@@ -339,7 +360,7 @@ public:
                         // can then replay this exact exchange after the short
                         // ordinary retry window, without requesting another code.
                         if(a.rotation.empty())a.rotation=randomKey();r.auth=a;rememberSession(s,a,epoch);
-                        Session fresh;for(unsigned attempt=0;;++attempt){try{fresh=session(request(s,"/api/v1/refresh",object("refresh_token",a.refresh),"",cancel,a.rotation,true));break;}catch(const NetworkError&){if(attempt||cancel.load())throw;}}
+                        Session fresh;for(unsigned attempt=0;;++attempt){try{fresh=session(request(s,"/api/v1/refresh",object("refresh_token",a.refresh),"",cancel,a.rotation,true));break;}catch(const NetworkError&){if(attempt>=4||cancel.load())throw;sceKernelDelayThread((attempt+1)*2000000);}}
                         require(fresh.account==a.account,"Account changed; synchronization stopped.");r.auth=a=fresh;r.remembered=false;if(!cancel.load()){rememberSession(s,fresh,epoch);r.remembered=true;}
                     }
                     require(a.until>sceKernelGetSystemTimeWide()+15000000,"Account refresh is temporarily unavailable. Retry shortly.");

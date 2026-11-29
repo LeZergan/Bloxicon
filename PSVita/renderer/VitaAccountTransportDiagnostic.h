@@ -20,6 +20,21 @@ inline const char* transportRouteClass(const char* route) {
     if(!std::strcmp(route,"/api/v1/avatar/sync"))return "avatar-sync";
     return "other";
 }
+// 1.3.2: timing of the first new connections that succeed (reused ones
+// report no TLS time), so handshake cost is measured, not inferred from the
+// failures a timeout cut short. Same redaction rules as below.
+inline void recordTransportConnect(CURL* curl,const char* route) {
+    if(!curl)return;
+    double connect=0,tls=0,total=0;
+    curl_easy_getinfo(curl,CURLINFO_APPCONNECT_TIME,&tls);
+    if(tls<=0)return;
+    static std::atomic<unsigned> emitted{0};
+    if(emitted.fetch_add(1,std::memory_order_relaxed)>=12)return;
+    curl_easy_getinfo(curl,CURLINFO_CONNECT_TIME,&connect);
+    curl_easy_getinfo(curl,CURLINFO_TOTAL_TIME,&total);
+    std::fprintf(stderr,"Vita account HTTPS connect: class=%s connect_ms=%.0f tls_ms=%.0f total_ms=%.0f\n",
+        transportRouteClass(route),connect*1000,(tls-connect)*1000,total*1000);
+}
 // Failure-only metadata. Never enable curl verbose output, print an error
 // buffer, URL, host/IP, headers, request/response body or account/token values.
 inline void recordTransportFailure(CURL* curl,CURLcode code,const char* route,bool cancelled) {

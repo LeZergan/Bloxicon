@@ -216,6 +216,7 @@ bool decodeLanControl(const void* data, size_t size, LanControl& value)
 #include <fstream>
 #include <fcntl.h>
 #include <unistd.h>
+#include <zlib.h>
 #include "ServerEndpoint.h"
 #include <sstream>
 #include <psp2/net/adhoc_matching.h>
@@ -317,6 +318,9 @@ struct Session::Impl
     uint64_t receiveHash=0,receiveDeadline=0;
     uint16_t receiveGamePort=0;
     bool receiveAccount=false,receiveResponded=false;
+    // Relay server burst support: 0 unknown, 1 seen (unrequested consecutive
+    // chunks arrived after a probe), -1 a whole place file came one by one.
+    int receiveBurst=0;
     std::thread shareThread;
 
     // Caller holds mutex; only live advertisements can be selected. Matching
@@ -470,6 +474,31 @@ bool Session::initialize(std::string& error)
     return true;
 }
 
+// A system common dialog keeps intercepting the controller until it is
+// terminated. Abort is asynchronous, so Term right after Abort fails while the
+// dialog is still closing, leaving the app drawing but permanently unable to
+// read input. Keep the frame loop alive until it settles, then retry Term.
+static void settleNetCheckDialog(const std::function<void()>& pump, bool abort)
+{
+    if (abort && sceNetCheckDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING)
+        sceNetCheckDialogAbort();
+    const uint64_t deadline = sceKernelGetSystemTimeWide() + 5000000ULL;
+    while (sceNetCheckDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING &&
+           sceKernelGetSystemTimeWide() < deadline)
+    {
+        if (pump) pump();
+        sceKernelDelayThread(16000);
+    }
+    for (unsigned attempt = 0; attempt < 120; ++attempt)
+    {
+        const int status = sceNetCheckDialogGetStatus();
+        if (status == SCE_COMMON_DIALOG_STATUS_NONE) return;
+        if (sceNetCheckDialogTerm() >= 0) return;
+        if (pump) pump();
+        sceKernelDelayThread(16000);
+    }
+}
+
 bool Session::prepareNativeAdhoc(std::string& error)
 {
     if (!initialize(error))
@@ -506,10 +535,9 @@ bool Session::prepareNativeAdhoc(std::string& error)
         }
         SceNetCheckDialogResult result = {};
         const bool finished = sceNetCheckDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_FINISHED;
-        if (!finished) sceNetCheckDialogAbort();
         const bool connected = finished && sceNetCheckDialogGetResult(&result) >= 0 &&
             result.result == SCE_COMMON_DIALOG_RESULT_OK;
-        sceNetCheckDialogTerm();
+        settleNetCheckDialog(impl->connectionPump, !finished);
         impl->ownsConnectionDialog = false;
         if (!connected)
         {
@@ -1058,7 +1086,7 @@ bool Session::beginFileBatch(const DiscoveredHost& host,std::string& error,const
     impl->receiveSocket=socket;impl->receiveAddress=host.address;
     impl->receiveHash=host.advertisement.placeHash;impl->receiveGamePort=host.advertisement.serverPort;
     impl->receiveDeadline=sceKernelGetSystemTimeWide()+900000000ULL;
-    impl->receiveAccount=isVerifiedAccountHost(host);impl->receiveResponded=false;
+    impl->receiveAccount=isVerifiedAccountHost(host);impl->receiveResponded=false;impl->receiveBurst=0;
     return true;
 }
 
@@ -1084,31 +1112,74 @@ bool Session::receiveFile(const DiscoveredHost& host,uint32_t file,const std::st
     if(!output){::close(descriptor);std::remove(destination.c_str());error="Could not save the received game.";return false;}
     struct OutputGuard {FILE*& output;const std::string& path;bool& success;
         ~OutputGuard(){if(output)std::fclose(output);if(!success)std::remove(path.c_str());}} outputGuard{output,destination,success};
+    std::setvbuf(output,nullptr,_IOFBF,Transfer::writeBufferBytes);
     uint64_t offset=0,total=0;bool first=true;uint64_t nextProgress=0;
+    // 1.2.1: the place file over the account relay asks for the deflate
+    // stream. 0 = asking, 1 = compressed stream (inflated into the file in
+    // order), -1 = raw (older host or too little saving). The caller still
+    // checks the finished file against the original's fingerprint.
+    int deflate=impl->receiveAccount&&!file?0:-1;
+    bool burstProbed=false;
+    z_stream inflater{};bool inflating=false,streamEnded=false;uint64_t inflated=0;
+    struct InflateGuard {z_stream& z;bool& on;~InflateGuard(){if(on)inflateEnd(&z);}} inflateGuard{inflater,inflating};
+    std::vector<unsigned char> inflateOut;
     const uint64_t transferStarted=sceKernelGetSystemTimeWide();
     const uint64_t transferDeadline=impl->receiveDeadline;
     // Keep native ad-hoc's conservative window; Wi-Fi pipelines enough original
     // bytes to cover Internet latency without allocating per-datagram objects.
-    const unsigned window=usesNativeAdhocTransport()?32:Transfer::Window::capacity;
+    // The verified account relay is a reliable stream and gets the full window.
+    const bool reliable=impl->receiveAccount;
+    // 1.2.1: the account relay queues at most 2 MiB of replies per player
+    // (tcp_tunnel MAX_TRANSFER_QUEUE). 2048 chunks with their headers are
+    // ~2.17 MB, so every 70 MB join overflowed ~51 times; each overflow
+    // dropped the rest of a 32-chunk burst (~1190 chunks re-requested only
+    // after a multi-second timeout: 83-260 s joins). 1792 chunks stay under it.
+    const unsigned window=usesNativeAdhocTransport()?32:reliable?1792u:256u;
     std::unique_ptr<Transfer::Window> pending(new(std::nothrow) Transfer::Window);
     if(!pending) {error="Not enough memory for game transfer.";return false;}
+    Transfer::Pacer pacer;uint64_t lastProgress=sceKernelGetSystemTimeWide();unsigned resent=0;
     while(first || offset<total) {
         bool accepted=false;
-        for(unsigned retry=0;retry<(impl->receiveAccount&&!impl->receiveResponded?
-                unsigned(RBX::Network::VitaOnlineTiming::publicPrejoinUs/250000ULL):40u) && !accepted;++retry) {
-            if(retry) pending->retry();
+        for(unsigned retry=0;!accepted;++retry) {
+            // Once the account relay has answered, retries are paced by the
+            // measured reply time and the give-up is time without progress.
+            // UDP and the account prejoin keep their fixed retry counts.
+            const bool adaptive=reliable&&impl->receiveResponded;
+            const uint64_t filled=sceKernelGetSystemTimeWide();
+            if(adaptive) {if(filled-lastProgress>=Transfer::Pacer::stallUs) break;}
+            else if(retry>=(reliable?unsigned(RBX::Network::VitaOnlineTiming::publicPrejoinUs/250000ULL):40u)) break;
+            if(retry&&adaptive) {
+                const unsigned expired=pending->expire(offset,first?1:window,filled,pacer.timeout(),Transfer::Pacer::resendBurst);
+                if(expired){resent+=expired;pacer.timedOut();}
+            } else if(retry) pending->retry();
+            const bool bursting=reliable&&impl->receiveBurst>0;
             for(unsigned slot=0;slot<(first?1:window);++slot) {
                 const uint64_t position=offset+slot*Transfer::chunkSize;
                 if(!first && position>=total) break;
                 if(pending->contains(position)) continue;
+                // One burst request covers a run of missing chunks.
+                unsigned run=1;
+                if(bursting)
+                    while(run<Transfer::burstChunks && slot+run<window && position+run*Transfer::chunkSize<total &&
+                          !pending->contains(position+run*Transfer::chunkSize)) ++run;
                 auto request=Transfer::requestPacket(host.advertisement.placeHash,file,position);
                 // Explicit SHA256/batch catalogue opt-in; old hosts ignore
                 // this reserved field and return their legacy empty manifest.
-                if(file&&impl->receiveAccount)Transfer::put(request,24,0x5242585441534841ULL,8);
+                // The relay's very first place request probes for bursts: an
+                // old host ignores the field for the place file (index 0).
+                if(deflate>=0)Transfer::put(request,24,Transfer::deflateCapability(bursting?run:Transfer::burstChunks),8);
+                else if(bursting)Transfer::put(request,24,Transfer::burstCapability(run),8);
+                // The burst probe: on the first request, or on the first one
+                // after an older host answered the deflate request raw.
+                else if(!file&&reliable&&impl->receiveBurst==0&&!burstProbed){Transfer::put(request,24,Transfer::burstCapability(Transfer::burstChunks),8);burstProbed=true;}
+                else if(file&&impl->receiveAccount)Transfer::put(request,24,Transfer::approvedCapability(),8);
                 if(RBX::Network::vitaSendto(socket,request.data(),request.size(),0,reinterpret_cast<SceNetSockaddr*>(&peer),sizeof(peer))==int(request.size()))
-                    pending->request(position);
+                    for(unsigned part=0;part<run;++part)pending->request(position+part*Transfer::chunkSize,filled);
+                slot+=run-1;
             }
-            const auto deadline=sceKernelGetSystemTimeWide()+250000;
+            auto deadline=filled+250000;
+            if(adaptive&&pending->outstanding(offset))
+                deadline=std::min(pending->sentAt(offset)+pacer.timeout(),lastProgress+Transfer::Pacer::stallUs);
             while(sceKernelGetSystemTimeWide()<deadline) {
                 const auto now=sceKernelGetSystemTimeWide();
                 if(now>=transferDeadline) {error="Game transfer timed out. Please try again.";return false;}
@@ -1116,25 +1187,63 @@ bool Session::receiveFile(const DiscoveredHost& host,uint32_t file,const std::st
                 std::array<unsigned char,Transfer::headerSize+Transfer::chunkSize> bytes={};
                 SceNetSockaddrIn sender={};unsigned length=sizeof(sender);
                 const int received=RBX::Network::vitaRecvfrom(socket,bytes.data(),bytes.size(),SCE_NET_MSG_DONTWAIT,reinterpret_cast<SceNetSockaddr*>(&sender),&length);
+                const bool deflated=deflate>=0&&received>=int(Transfer::headerSize)&&Transfer::validDeflate(bytes.data(),received);
                 if(received>=int(Transfer::headerSize) && sender.sin_addr.s_addr==peer.sin_addr.s_addr && sender.sin_port==peer.sin_port && sender.sin_vport==peer.sin_vport &&
-                   Transfer::valid(bytes.data(),received) && Transfer::get(bytes.data(),4,4)==file &&
+                   (Transfer::valid(bytes.data(),received)||deflated) && Transfer::get(bytes.data(),4,4)==file &&
                    Transfer::get(bytes.data(),8,8)==host.advertisement.placeHash) {
+                    // One kind per transfer: a reply of the other kind is stale.
+                    if((deflate==1&&!deflated)||(deflate==-1&&deflated)) continue;
                     const uint64_t position=Transfer::get(bytes.data(),16,8);
                     const auto advertised=Transfer::get(bytes.data(),24,8);
                     if(advertised>maximumBytes) {error="Server transfer exceeds its allowed size.";return false;}
                     if((!first && advertised!=total) || position>advertised ||
-                       position<offset || position>=offset+window*Transfer::chunkSize || position%Transfer::chunkSize ||
-                       !pending->outstanding(position)) continue;
+                       position<offset || position>=offset+window*Transfer::chunkSize || position%Transfer::chunkSize) continue;
+                    if(!pending->outstanding(position)) {
+                        // A burst chunk nobody asked for one by one: only from
+                        // the probe or a burst, and never a duplicate.
+                        if(!reliable || impl->receiveBurst<0 || pending->contains(position) || position==0) continue;
+                        pending->request(position,0);
+                        if(impl->receiveBurst==0){impl->receiveBurst=1;std::fprintf(stderr,"Vita transfer: relay server sends bursts of %u chunks\n",Transfer::burstChunks);}
+                    }
                     const size_t count=received-Transfer::headerSize;
                     if(count!=std::min(uint64_t(Transfer::chunkSize),advertised-position)) continue;
+                    if(deflate==0) {
+                        deflate=deflated?1:-1;
+                        if(deflated) {
+                            if(inflateInit(&inflater)!=Z_OK){error="Not enough memory for game transfer.";return false;}
+                            inflating=true;inflateOut.resize(64*1024);
+                        }
+                    }
                     total=advertised;first=false;impl->receiveResponded=true;
+                    const uint64_t rtt=pending->rttSample(position,now);
                     if(!pending->accept(position,bytes.data()+Transfer::headerSize,count)) continue;
+                    pacer.sample(rtt);lastProgress=now;
                     const auto* next=pending->next(offset);
                     while(next) {
+                        if(deflate==1) {
+                            // Inflate this in-order compressed chunk into the file.
+                            if(streamEnded&&next->count) {error="The game download was damaged. Please try again.";return false;}
+                            inflater.next_in=const_cast<Bytef*>(next->bytes.data());inflater.avail_in=uInt(next->count);
+                            // A full output buffer may leave more output pending
+                            // inside zlib even after all input was consumed.
+                            while(!streamEnded) {
+                                inflater.next_out=inflateOut.data();inflater.avail_out=uInt(inflateOut.size());
+                                const int result=inflate(&inflater,Z_NO_FLUSH);
+                                const size_t produced=inflateOut.size()-inflater.avail_out;
+                                if(result==Z_BUF_ERROR&&!produced) break; // needs the next chunk
+                                if(result!=Z_OK&&result!=Z_STREAM_END&&result!=Z_BUF_ERROR) {error="The game download was damaged. Please try again.";return false;}
+                                inflated+=produced;
+                                if(inflated>maximumBytes) {error="Server transfer exceeds its allowed size.";return false;}
+                                if(produced&&std::fwrite(inflateOut.data(),1,produced,output)!=produced) {error="Could not save the received game.";return false;}
+                                if(result==Z_STREAM_END){streamEnded=true;if(inflater.avail_in){error="The game download was damaged. Please try again.";return false;}break;}
+                                if(!inflater.avail_in&&inflater.avail_out) break;
+                            }
+                        } else {
                         const size_t written=std::fwrite(next->bytes.data(),1,next->count,output);
                         if(written!=next->count) {error="Could not save the received game.";return false;}
+                        }
                         const size_t consumed=next->count;
-                        pending->consume(offset);offset+=consumed;accepted=true;
+                        pending->consume(offset);offset+=consumed;accepted=true;pacer.progress();
                         next=pending->next(offset);
                     }
                     // Drain replies already available before refilling the
@@ -1149,11 +1258,169 @@ bool Session::receiveFile(const DiscoveredHost& host,uint32_t file,const std::st
         }
         if(!accepted) {error="Game transfer stopped. Refresh and try again.";return false;}
     }
+    if(deflate==1&&!streamEnded) {error="The game download was damaged. Please try again.";return false;}
     const int closed=std::fclose(output);output=nullptr;
     if(closed!=0) {error="Could not finish saving the game.";return false;}
     success=true;
-    std::fprintf(stderr,"Vita file transfer complete: file=%u bytes=%llu seconds=%.3f window=%u\n",file,
-        static_cast<unsigned long long>(total),double(sceKernelGetSystemTimeWide()-transferStarted)/1000000.,window);
+    // A whole multi-chunk place file without one burst chunk: an older host.
+    if(reliable&&!file&&impl->receiveBurst==0&&total>Transfer::chunkSize)impl->receiveBurst=-1;
+    std::fprintf(stderr,"Vita file transfer complete: file=%u bytes=%llu seconds=%.3f window=%u srtt_ms=%llu resent=%u burst=%d deflate=%d inflated=%llu\n",file,
+        static_cast<unsigned long long>(total),double(sceKernelGetSystemTimeWide()-transferStarted)/1000000.,window,
+        static_cast<unsigned long long>(pacer.smoothed()/1000),resent,impl->receiveBurst,deflate,static_cast<unsigned long long>(inflated));
+    return true;
+}
+
+bool Session::receiveFiles(const DiscoveredHost& host,const std::vector<BatchFile>& files,
+    const std::function<bool(uint64_t,uint64_t)>& progress,std::string& error) {
+    if(files.empty())return true;
+    if(impl->receiveSocket<0) {error="The verified game transfer changed. Please reconnect.";return false;}
+    if(impl->receiveAddress.s_addr!=host.address.s_addr || impl->receiveHash!=host.advertisement.placeHash ||
+       impl->receiveGamePort!=host.advertisement.serverPort ||
+       (impl->receiveAccount&&!isVerifiedAccountHost(host))) {
+        error="The verified game transfer changed. Please reconnect.";return false;
+    }
+    // The files form one virtual stream of chunk-aligned slots: file i owns
+    // chunks [base[i], base[i]+count). Window positions are virtual offsets,
+    // so one fixed window keeps up to `window` requests in flight across
+    // file boundaries while each file is still written strictly in order.
+    const size_t chunk=Transfer::chunkSize;
+    std::vector<uint64_t> base(files.size()+1,0);
+    std::map<uint32_t,size_t> byId;
+    uint64_t allBytes=0;
+    for(size_t i=0;i<files.size();++i) {
+        if(files[i].bytes>Transfer::maxFileSize||files[i].destination.empty()||!byId.emplace(files[i].file,i).second) {
+            error="Invalid game transfer bound.";return false;
+        }
+        base[i+1]=base[i]+(files[i].bytes+chunk-1)/chunk;allBytes+=files[i].bytes;
+    }
+    const uint64_t totalChunks=base.back();
+    std::vector<bool> created(files.size(),false);
+    FILE* output=nullptr;size_t current=0;bool success=false;
+    struct Cleanup {FILE*& output;const std::vector<BatchFile>& files;std::vector<bool>& created;bool& success;
+        ~Cleanup(){if(output)std::fclose(output);if(!success)for(size_t i=0;i<files.size();++i)if(created[i])std::remove(files[i].destination.c_str());}}
+        cleanup{output,files,created,success};
+    // Opens file i (empty files complete immediately) and advances past
+    // every file whose chunks have all been written.
+    const auto openFile=[&](size_t i)->bool {
+        const int descriptor=::open(files[i].destination.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        if(descriptor<0) {error="Could not create a new transfer file; existing bytes were preserved.";return false;}
+        created[i]=true;output=::fdopen(descriptor,"wb");
+        if(!output){::close(descriptor);error="Could not save the received game.";return false;}
+        std::setvbuf(output,nullptr,_IOFBF,size_t(std::min<uint64_t>(Transfer::writeBufferBytes,std::max<uint64_t>(files[i].bytes,chunk))));
+        return true;
+    };
+    const auto advance=[&](uint64_t consumed)->bool {
+        while(current<files.size() && consumed>=base[current+1]) {
+            if(!output && !openFile(current))return false;
+            const int closed=std::fclose(output);output=nullptr;
+            if(closed!=0) {error="Could not finish saving the game.";return false;}
+            ++current;
+        }
+        return true;
+    };
+    const int socket=impl->receiveSocket;
+    SceNetSockaddrIn peer={};peer.sin_len=sizeof(peer);peer.sin_family=SCE_NET_AF_INET;
+    peer.sin_addr=host.address;transferPort(peer,Transfer::port,usesNativeAdhocTransport());
+    // Same pacing as receiveFile: the verified account relay is a reliable
+    // stream with the full window; UDP keeps its window and fixed retries.
+    const bool reliable=impl->receiveAccount;
+    // 1.2.1: the account relay queues at most 2 MiB of replies per player
+    // (tcp_tunnel MAX_TRANSFER_QUEUE). 2048 chunks with their headers are
+    // ~2.17 MB, so every 70 MB join overflowed ~51 times; each overflow
+    // dropped the rest of a 32-chunk burst (~1190 chunks re-requested only
+    // after a multi-second timeout: 83-260 s joins). 1792 chunks stay under it.
+    const unsigned window=usesNativeAdhocTransport()?32:reliable?1792u:256u;
+    std::unique_ptr<Transfer::Window> pending(new(std::nothrow) Transfer::Window);
+    if(!pending) {error="Not enough memory for game transfer.";return false;}
+    const uint64_t started=sceKernelGetSystemTimeWide();
+    const uint64_t transferDeadline=impl->receiveDeadline;
+    uint64_t next=0,doneBytes=0,nextProgress=0;
+    Transfer::Pacer pacer;uint64_t lastProgress=started;unsigned resent=0;
+    // Index of the file that owns virtual chunk v (base is sorted).
+    const auto owner=[&](uint64_t v){return size_t(std::upper_bound(base.begin(),base.end(),v)-base.begin())-1;};
+    if(!advance(0))return false;
+    while(next<totalChunks) {
+        bool accepted=false;
+        for(unsigned retry=0;!accepted;++retry) {
+            const bool adaptive=reliable&&impl->receiveResponded;
+            const uint64_t filled=sceKernelGetSystemTimeWide();
+            if(adaptive) {if(filled-lastProgress>=Transfer::Pacer::stallUs) break;}
+            else if(retry>=(reliable?unsigned(RBX::Network::VitaOnlineTiming::publicPrejoinUs/250000ULL):40u)) break;
+            if(retry&&adaptive) {
+                const unsigned expired=pending->expire(next*chunk,window,filled,pacer.timeout(),Transfer::Pacer::resendBurst);
+                if(expired){resent+=expired;pacer.timedOut();}
+            } else if(retry) pending->retry();
+            const bool bursting=reliable&&impl->receiveBurst>0;
+            for(unsigned slot=0;slot<window;++slot) {
+                const uint64_t v=next+slot;
+                if(v>=totalChunks)break;
+                const uint64_t position=v*chunk;
+                if(pending->contains(position))continue;
+                const size_t i=owner(v);
+                // A burst never crosses into the next file.
+                unsigned run=1;
+                if(bursting)
+                    while(run<Transfer::burstChunks && slot+run<window && v+run<base[i+1] && !pending->contains((v+run)*chunk)) ++run;
+                auto request=Transfer::requestPacket(host.advertisement.placeHash,files[i].file,(v-base[i])*chunk);
+                if(bursting)Transfer::put(request,24,Transfer::burstCapability(run),8);
+                else if(files[i].file&&impl->receiveAccount)Transfer::put(request,24,Transfer::approvedCapability(),8);
+                if(RBX::Network::vitaSendto(socket,request.data(),request.size(),0,reinterpret_cast<SceNetSockaddr*>(&peer),sizeof(peer))==int(request.size()))
+                    for(unsigned part=0;part<run;++part)pending->request((v+part)*chunk,filled);
+                slot+=run-1;
+            }
+            auto deadline=filled+250000;
+            if(adaptive&&pending->outstanding(next*chunk))
+                deadline=std::min(pending->sentAt(next*chunk)+pacer.timeout(),lastProgress+Transfer::Pacer::stallUs);
+            while(sceKernelGetSystemTimeWide()<deadline) {
+                const auto now=sceKernelGetSystemTimeWide();
+                if(now>=transferDeadline) {error="Game transfer timed out. Please try again.";return false;}
+                if(progress && now>=nextProgress) {nextProgress=now+50000;if(!progress(doneBytes,allBytes)) {error="Transfer cancelled.";return false;}}
+                std::array<unsigned char,Transfer::headerSize+Transfer::chunkSize> bytes={};
+                SceNetSockaddrIn sender={};unsigned length=sizeof(sender);
+                const int received=RBX::Network::vitaRecvfrom(socket,bytes.data(),bytes.size(),SCE_NET_MSG_DONTWAIT,reinterpret_cast<SceNetSockaddr*>(&sender),&length);
+                if(received>=int(Transfer::headerSize) && sender.sin_addr.s_addr==peer.sin_addr.s_addr && sender.sin_port==peer.sin_port && sender.sin_vport==peer.sin_vport &&
+                   Transfer::valid(bytes.data(),received) && Transfer::get(bytes.data(),8,8)==host.advertisement.placeHash) {
+                    const auto found=byId.find(uint32_t(Transfer::get(bytes.data(),4,4)));
+                    if(found==byId.end())continue;
+                    const size_t i=found->second;
+                    const uint64_t position=Transfer::get(bytes.data(),16,8);
+                    const uint64_t advertised=Transfer::get(bytes.data(),24,8);
+                    if(advertised!=files[i].bytes) {error="A server asset changed during transfer. Please try again.";return false;}
+                    if(position>=advertised || position%chunk)continue;
+                    const uint64_t v=base[i]+position/chunk;
+                    if(v<next || v>=next+window)continue;
+                    const size_t count=received-Transfer::headerSize;
+                    if(count!=std::min(uint64_t(chunk),advertised-position))continue;
+                    // Burst chunks of a cut-short burst arrive unrequested.
+                    if(bursting && !pending->contains(v*chunk))pending->request(v*chunk,0);
+                    const uint64_t rtt=pending->rttSample(v*chunk,now);
+                    if(!pending->accept(v*chunk,bytes.data()+Transfer::headerSize,count))continue;
+                    impl->receiveResponded=true;pacer.sample(rtt);lastProgress=now;
+                    const auto* ready=pending->next(next*chunk);
+                    while(ready) {
+                        const size_t owned=owner(next);
+                        if(owned!=current) {error="Game transfer stopped. Refresh and try again.";return false;}
+                        if(!output && !openFile(current))return false;
+                        if(std::fwrite(ready->bytes.data(),1,ready->count,output)!=ready->count) {error="Could not save the received game.";return false;}
+                        doneBytes+=ready->count;pending->consume(next*chunk);++next;accepted=true;pacer.progress();
+                        if(!advance(next))return false;
+                        ready=pending->next(next*chunk);
+                    }
+                    if(next==totalChunks)break;
+                    continue;
+                }
+                if(accepted)break;
+                sceKernelDelayThread(1000);
+            }
+        }
+        if(!accepted) {error="Game transfer stopped. Refresh and try again.";return false;}
+    }
+    if(!advance(totalChunks))return false;
+    success=true;
+    if(progress)progress(allBytes,allBytes);
+    std::fprintf(stderr,"Vita batch transfer complete: files=%u bytes=%llu seconds=%.3f window=%u srtt_ms=%llu resent=%u burst=%d\n",unsigned(files.size()),
+        static_cast<unsigned long long>(allBytes),double(sceKernelGetSystemTimeWide()-started)/1000000.,window,
+        static_cast<unsigned long long>(pacer.smoothed()/1000),resent,impl->receiveBurst);
     return true;
 }
 
@@ -1524,8 +1791,7 @@ void Session::stop()
         return;
     if (impl->ownsConnectionDialog)
     {
-        sceNetCheckDialogAbort();
-        sceNetCheckDialogTerm();
+        settleNetCheckDialog(impl->connectionPump, true);
         impl->ownsConnectionDialog = false;
     }
     endFileBatch();

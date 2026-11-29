@@ -10,7 +10,12 @@
 namespace RBX { namespace Network { namespace VitaOnlineTiming {
 // Keep the UI cancellable throughout these budgets. Public prejoin and send
 // retries must allow the transport's complete handshake window plus a reply.
-static constexpr uint64_t standardPortProbeUs=5000000ULL;
+// 1.3.3: 8 s (was 5). A Vita's first full TLS handshake costs 3.4 s median,
+// 4.8 s p90 of CPU (player logs) plus four round trips; from Asia/South
+// America (150-250 ms RTT to Amsterdam) the 443 probe expired mid-handshake
+// and fell back to WebSocket, which then paid a second full handshake. The
+// gateway's own TLS handshake timeout is 8 s.
+static constexpr uint64_t standardPortProbeUs=8000000ULL;
 static constexpr uint64_t webSocketProbeUs=8000000ULL;
 static constexpr uint64_t legacyHandshakeUs=15000000ULL;
 static constexpr uint64_t handshakeUs=standardPortProbeUs+webSocketProbeUs+legacyHandshakeUs;

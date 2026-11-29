@@ -80,26 +80,31 @@ inline bool redirectAllowed(std::string target){
     return networkAllowed(target);
 }
 // Display only: never alter script properties, content identifiers or originals.
+inline bool displayWordAt(const std::string& source,size_t at,const char* word){
+    for(size_t i=0;word[i];++i)if(at+i>=source.size()||(static_cast<unsigned char>(source[at+i])|32u)!=static_cast<unsigned char>(word[i]))return false;
+    return true;
+}
+inline size_t displayBrandLength(const std::string& source,size_t at){return displayWordAt(source,at,"roblox")?6:displayWordAt(source,at,"robux")?5:0;}
 inline size_t findDisplayBrand(const std::string& source,size_t offset=0){
-    if(source.size()<6||offset>source.size()-6)return std::string::npos;
-    const size_t last=source.size()-6;
+    if(source.size()<5||offset>source.size()-5)return std::string::npos;
+    const size_t last=source.size()-5;
     for(size_t i=offset;i<=last;++i)
-        if((static_cast<unsigned char>(source[i])|32u)=='r'&&
-           (static_cast<unsigned char>(source[i+1])|32u)=='o'&&
-           (static_cast<unsigned char>(source[i+2])|32u)=='b'&&
-           (static_cast<unsigned char>(source[i+3])|32u)=='l'&&
-           (static_cast<unsigned char>(source[i+4])|32u)=='o'&&
-           (static_cast<unsigned char>(source[i+5])|32u)=='x')return i;
+        if((static_cast<unsigned char>(source[i])|32u)=='r'&&displayBrandLength(source,i))return i;
     return std::string::npos;
+}
+inline const char* displayBrandReplacement(const std::string& source,size_t at){
+    if(displayBrandLength(source,at)==6)return "Bloxicon";
+    if(source[at+1]=='O')return "CREDITS";
+    return source[at]=='R'?"Credits":"credits";
 }
 inline std::string replaceDisplayBrand(const std::string& source,size_t first){
     size_t count=0;
-    for(size_t at=first;at!=std::string::npos;at=findDisplayBrand(source,at+6))++count;
+    for(size_t at=first;at!=std::string::npos;at=findDisplayBrand(source,at+displayBrandLength(source,at)))++count;
     std::string result;size_t offset=0;
     if(count>(result.max_size()-source.size())/2)throw std::length_error("Display text is too long");
     result.reserve(source.size()+count*2);
     size_t found=first;
-    do{result.append(source,offset,found-offset);result+="Bloxicon";offset=found+6;found=findDisplayBrand(source,offset);}while(found!=std::string::npos);
+    do{result.append(source,offset,found-offset);result+=displayBrandReplacement(source,found);offset=found+displayBrandLength(source,found);found=findDisplayBrand(source,offset);}while(found!=std::string::npos);
     result.append(source,offset,std::string::npos);return result;
 }
 inline std::string displayText(const std::string& source){

@@ -51,7 +51,7 @@ bool chooseTitleMatch(Sampler& sampler,const RuntimeSettings& settings,LoaderPag
         pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,settings.acceptCircle);applyLoaderStick(pad,stick);
         unsigned pressed=pad.buttons&~previous;const auto now=sceKernelGetSystemTimeWide();
         const unsigned nav=pad.buttons&(SCE_CTRL_UP|SCE_CTRL_DOWN);
-        if(nav&&now>=nextRepeat){pressed|=nav;nextRepeat=now+(nav==(previous&nav)?140000:350000);}if(!nav)nextRepeat=0;
+        if(nav&&now>=nextRepeat){pressed|=nav;nextRepeat=now+(nav==(previous&nav)?80000:260000);}if(!nav)nextRepeat=0;
         previous=pad.buttons;bool touching=false;
         for(const auto& touch:touches){if(touch.reportNum&&!wasTouch){
             const float x=(touch.report[0].x-panel.minAaX)*960.f/std::max(1,int(panel.maxAaX-panel.minAaX));

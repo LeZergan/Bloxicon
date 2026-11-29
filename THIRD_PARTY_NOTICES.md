@@ -11,6 +11,7 @@ force; the Bloxicon licenses do not replace them.
 | Zstandard decoder | `PSVita/compat/zstd` | BSD; see `LICENSE` and source notices |
 | SoLoud Vita output backend | `PSVita/compat/SoLoudVitaOutput.cpp` | zlib license; see the notice at the top of the file |
 | minimp3 | `PSVita/compat/thirdparty/minimp3` | CC0/public-domain dedication in the source headers |
+| VitaShell package header template | `PSVita/updater/HeadBinTemplate.inc` (data from VitaShell `resources/head.bin`) | GPL-3.0; see [VitaShell upstream](https://github.com/TheOfficialFloW/VitaShell) |
 | vitaGL | External VitaSDK dependency | Upstream GPL-3.0 and LGPL-3.0 notices; see upstream `COPYING`, `COPYING.LESSER` and individual source headers |
 
 [vitaGL upstream](https://github.com/Rinnegatamante/vitaGL) supplies its own

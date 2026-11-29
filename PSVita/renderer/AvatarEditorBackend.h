@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 
+#include "AvatarLimbMixData.h"
 namespace VitaAvatar {
 // UI/platform boundary. The implementation renders the original Roblox character and scene.
 class EditorBackend
@@ -28,6 +29,9 @@ public:
     virtual bool request(const Profile& selection) = 0;
     virtual bool applyAccountProfile(const std::string&) { return false; }
     virtual bool testing() const = 0;
+    // Per-limb body parts (AvatarLimbMix.h); unsupported backends return null/false.
+    virtual const LimbMix* limbMix() const { return nullptr; }
+    virtual bool setLimbMix(const LimbMix&) { return false; }
     virtual bool busy() const = 0;
     virtual const std::string& status() const = 0;
     virtual std::string exitMessage() const { return std::string(); }

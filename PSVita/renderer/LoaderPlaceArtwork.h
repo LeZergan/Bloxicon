@@ -17,6 +17,7 @@ class PlaceArtworkRequest {
     ArtworkRetry retry;
 public:
     bool initialized()const{return known;}
+    bool busy()const{return pending;}
     void pause(){if(pending){task.cancel();pending=false;retry.busy(artworkNow());}}
     void reset(){task.cancel();identity.clear();localPath.clear();archive={};known=pending=cacheOnly=false;retry={};}
     bool advance(std::string& path,uint64_t now){

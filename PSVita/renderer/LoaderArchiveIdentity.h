@@ -9,6 +9,7 @@
 #include <atomic>
 #include <array>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -25,7 +26,10 @@ inline bool validHash(const std::string& hash){
 }
 // Read the original bytes on a worker. Git object framing identifies an exact
 // archived file even after it is renamed; no filter, conversion or write runs.
-inline std::string fileHash(const std::string& path,unsigned long long size,const std::atomic<bool>& cancelled){
+// 1.3.3: observe (optional) sees every byte of the same read, so an install
+// can compute its other digests without reading the file a second time.
+inline std::string fileHash(const std::string& path,unsigned long long size,const std::atomic<bool>& cancelled,
+                            const std::function<void(const char*,size_t)>& observe=std::function<void(const char*,size_t)>()){
     if(cancelled.load(std::memory_order_acquire)||!size||size>128ull*1024*1024)return {};
 #if defined(_WIN32)
     std::ifstream input(std::filesystem::u8path(path),std::ios::binary);
@@ -43,6 +47,7 @@ inline std::string fileHash(const std::string& path,unsigned long long size,cons
         input.read(buffer.data(),buffer.size());const size_t bytes=size_t(input.gcount());
         if(bytes>size-read)return {};
         hash.process_bytes(buffer.data(),bytes);read+=bytes;
+        if(observe&&bytes)observe(buffer.data(),bytes);
     }
     if(!input.eof()||read!=size||cancelled.load(std::memory_order_acquire))return {};
     boost::uuids::detail::sha1::digest_type digest;hash.get_digest(digest);std::ostringstream text;

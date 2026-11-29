@@ -100,6 +100,6 @@ template<class Sampler>void showBadgeCollection(Sampler& sampler,const RuntimeSe
                 }
             }
         }
-        hints.draw(12,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,detail?"Collection":"Open"},{RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONL1,!detail&&awards.size()>4?"Pages":"",RBX::SDLK_GAMEPAD_BUTTONR1}});vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        hints.draw(12,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,detail?"Collection":"Open"},{RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONL1,!detail&&awards.size()>4?"Pages":"",RBX::SDLK_GAMEPAD_BUTTONR1}});vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }

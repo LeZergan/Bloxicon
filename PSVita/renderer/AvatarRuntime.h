@@ -25,6 +25,7 @@
 #include <bcrypt.h>
 #else
 #include <openssl/sha.h>
+#include "util/VitaSha256.h"
 #endif
 #include <atomic>
 #include <cerrno>
@@ -54,7 +55,7 @@ inline std::string sha256(const std::string& data)
     BCryptCloseAlgorithmProvider(algorithm, 0);
     if (!ok) return {};
 #else
-    if (!SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(), result)) return {};
+    if (!RBX::VitaSha256::digest(data.data(), data.size(), result)) return {};
 #endif
     static const char hex[]="0123456789abcdef";
     std::string text(64,'0');
@@ -212,7 +213,9 @@ inline void validateRoots(const RBX::Instances& roots, Category category, const 
                 const int part=static_cast<int>(body->getBodyPart());
                 if(category!=Category::Package || node.second!=0 || part<RBX::CharacterMesh::HEAD ||
                     part>RBX::CharacterMesh::RIGHTLEG || !bodyParts.insert(part).second ||
-                    body->meshAssetId<=0 || body->baseTextureAssetId<0 || body->overlayTextureAssetId<0)
+                    // A zero ID means "no asset", as in the original engine;
+                    // every nonzero ID is still checked against verified bytes.
+                    body->meshAssetId<0 || body->baseTextureAssetId<0 || body->overlayTextureAssetId<0)
                     throw std::runtime_error("Body package contains invalid or duplicate R6 parts");
                 // CharacterMesh stores these references as integers rather
                 // than FileMesh properties. Check the original IDs directly;

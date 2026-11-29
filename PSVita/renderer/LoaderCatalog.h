@@ -4,6 +4,7 @@
 // owner's permission for this base, do not modify, port, rebrand or redistribute this file.
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
+#include "VitaPlaceLimits.h"
 #include "LoaderArtworkPolicy.h"
 #include "LoaderGameInfo.h"
 #include "LoaderArchiveIdentity.h"
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <set>
 #include <map>
@@ -59,6 +61,13 @@ struct CatalogItem
     std::string serverStatus,testedBy,artworkKind,launchScope;
     unsigned long long launches=0,launchSince=0;bool launchesKnown=false;
     bool serverKnown=false,serverAvailable=false;unsigned long long serverSampledAt=0;
+    bool assetsKnown=false;unsigned assetsDetected=0,assetsPacked=0,assetsMissing=0;
+    bool ratingKnown=false;unsigned ratingTenths=0,ratingCount=0;
+    // v1.2: first upload time (unix s, 0 = unknown) and a Vita platform original.
+    unsigned long long uploadedAt=0;bool vitaOriginal=false;
+    // Small 384x216 card of thumbnailUrl (content-addressed); downloaded instead
+    // of the full image when no bundled copy exists. Empty = none published.
+    std::string thumbnailCardUrl;
 
     CatalogItem(const std::string& name = std::string(),
                 const std::string& url = std::string(),
@@ -1259,7 +1268,7 @@ inline size_t catalogRetainedDownloadBytes(const CatalogItem& item)
     if (!downloadResumeMetadataMatches(tempPath,item))
         return 0;
     const unsigned long long bytes=fileSize(tempPath);
-    return bytes<=48ull*1024ull*1024ull?static_cast<size_t>(bytes):0;
+    return bytes<=VitaPlaceLimits::downloadBytes()?static_cast<size_t>(bytes):0;
 }
 
 enum CatalogInstallState
@@ -1516,7 +1525,7 @@ inline void appendSeedCatalog(std::vector<CatalogItem>& out, CatalogNameIndex* i
         unsigned long long size = 0;
         std::istringstream sizeStream(line.substr(second + 1));
         sizeStream >> size;
-        if (size > 48ull * 1024ull * 1024ull)
+        if (size > VitaPlaceLimits::downloadBytes())
             continue;
 
         appendUniqueCatalogItem(out, CatalogItem(name, url, size, false, "SEED"), index);
@@ -1575,7 +1584,7 @@ inline bool parseGithubCatalog(const std::string& json, std::vector<CatalogItem>
         unsigned long long size = 0;
         if (item.HasMember("size") && item["size"].IsUint64())
             size = item["size"].GetUint64();
-        if (size > 48ull * 1024ull * 1024ull)
+        if (size > VitaPlaceLimits::downloadBytes())
             continue;
         if (item.HasMember("sha") && item["sha"].IsString())
         {
@@ -1896,7 +1905,7 @@ inline bool parseGithubTreeCatalog(const std::string& json, std::vector<CatalogI
         unsigned long long size = 0;
         if (item.HasMember("size") && item["size"].IsUint64())
             size = item["size"].GetUint64();
-        if (size > 48ull * 1024ull * 1024ull)
+        if (size > VitaPlaceLimits::downloadBytes())
             continue;
         if (item.HasMember("sha") && item["sha"].IsString())
         {
@@ -2100,7 +2109,12 @@ inline bool ensureThumbnailCached(const CatalogItem& item, std::string& path, st
 #if defined(RBX_PLATFORM_PSVITA)
     RBX::Bloxicon::PublicArtworkScope artworkScope(item.thumbnailUrl);
 #endif
-    if (!fetchExternalToFile(item.thumbnailUrl, staged, 2u * 1024u * 1024u,
+    // A bundled, content-addressed snapshot avoids the network entirely.
+    const bool bundled = copyBundledArtwork(item.thumbnailUrl, staged);
+    // v1.2: download the small card when the server published one.
+    const std::string& remote = !item.thumbnailCardUrl.empty() && trustedPlaceArtworkUrl(item.thumbnailCardUrl) ?
+        item.thumbnailCardUrl : item.thumbnailUrl;
+    if (!bundled && !fetchExternalToFile(remote, staged, 2u * 1024u * 1024u,
                              error, false, false, bytes, 15000))
     {
         std::remove(staged.c_str());
@@ -2162,14 +2176,17 @@ inline std::vector<CatalogItem> onlineCatalog(std::string& status, bool forceRef
     const std::string root="ux0:/data/Bloxicon/system/catalog";
     // Keep downloaded catalogues outside the immutable paths provided by the PAC.
     const std::string live=root+"/live";
-    const std::string cache=live+"/pool-manifest.json";
+    // Consoles granted the enlarged heap read index v3 (fixed copies up to
+    // 80 MiB); others keep the 48 MiB-safe v2 index. Separate caches.
+    const int index=VitaPlaceLimits::enlargedHeap()?3:2;
+    const std::string cache=live+(index==3?"/pool-manifest.v3.json":"/pool-manifest.json");
     const std::string origin=CatalogDownloadPolicy::poolOrigin();
     recoverAtomicTarget(cache);
     std::string cached;readCatalogCache(cache,cached,128u*1024u);
     std::string lastError;
-    const auto load=[&](const std::string& manifest,bool network,std::vector<CatalogItem>& result)->bool {
+    const auto load=[&](const std::string& manifest,bool network,std::vector<CatalogItem>& result,int version)->bool {
         std::vector<OwnedPlaceCatalog::Page> pages;size_t records=0;
-        if(!OwnedPlaceCatalog::manifest(manifest,pages,records)){lastError="Invalid archive manifest.";return false;}
+        if(!OwnedPlaceCatalog::manifest(manifest,pages,records,version)){lastError="Invalid archive manifest.";return false;}
         std::vector<CatalogItem> staged;staged.reserve(records);
         for(const auto& page:pages){
             if(policy.stopped())return false;
@@ -2188,7 +2205,7 @@ inline std::vector<CatalogItem> onlineCatalog(std::string& status, bool forceRef
                 }
                 valid=OwnedPlaceCatalog::validPage(page,data);downloaded=valid;
             }
-            if(!valid||!OwnedPlaceCatalog::parsePage(data,page.records,staged,supportedPlaceName)) {
+            if(!valid||!OwnedPlaceCatalog::parsePage(data,page.records,staged,supportedPlaceName,version)) {
                 lastError="Archive page failed its integrity check.";return false;
             }
             // Content-addressed local/bundled pages are already verified. Only
@@ -2198,21 +2215,28 @@ inline std::vector<CatalogItem> onlineCatalog(std::string& status, bool forceRef
                 writeAtomic(pageCache,data);
             }
         }
-        if(staged.size()!=records||policy.stopped())return false;
+        // Pages may skip records too large for this console; never more than listed.
+        if(staged.size()>records||policy.stopped())return false;
         result.swap(staged);return true;
     };
     std::vector<CatalogItem> result;
     const auto loadSaved=[&]() {
-        if(!cached.empty()&&load(cached,false,result))return true;
+        if(!cached.empty()&&load(cached,false,result,index))return true;
+        // Offline v3 consoles fall back to the bundled v3 index, the v2 cache,
+        // then the bundled v2 index.
+        if(index==3){
+            std::string v3;readCatalogCache(root+"/pool-manifest.v3.json",v3,128u*1024u);if(!v3.empty()&&load(v3,false,result,3))return true;
+            std::string v2;readCatalogCache(live+"/pool-manifest.json",v2,128u*1024u);if(!v2.empty()&&load(v2,false,result,2))return true;
+        }
         std::string bundled;
-        return readCatalogCache(root+"/pool-manifest.json",bundled,128u*1024u)&&load(bundled,false,result);
+        return readCatalogCache(root+"/pool-manifest.json",bundled,128u*1024u)&&load(bundled,false,result,2);
     };
     if(!forceRefresh&&policy.cacheOnly&&loadSaved()){
         enrichOwnedCatalogue(result,policy);status="Bloxicon archive: "+std::to_string(result.size())+" places.";return result;
     }
     if(policy.mayFetch()&&!policy.stopped()){
         std::string fresh,error;
-        if(fetchExternal(origin+"/place-pool/vita/manifest.json",fresh,error)&&load(fresh,true,result)){
+        if(fetchExternal(origin+(index==3?"/place-pool/vita/manifest.v3.json":"/place-pool/vita/manifest.json"),fresh,error)&&load(fresh,true,result,index)){
             if(!policy.stopped()&&fresh!=cached){
                 std::string bundled;
                 if(!cached.empty()||!readCatalogCache(root+"/pool-manifest.json",bundled,128u*1024u)||fresh!=bundled){
@@ -2267,6 +2291,19 @@ inline std::vector<CatalogItem> filterCatalogItems(const std::vector<CatalogItem
     return result;
 }
 
+// 1.3.3: the Vita app installs an observer that sees the bytes of the
+// install's checksum read and, after the commit, remembers the installed
+// game's SHA-256 and fingerprint (the first join then skips a full read).
+struct InstallDigestObserver {
+    std::function<void(const char*,size_t)> bytes;
+    std::function<void(const std::string&,unsigned long long)> committed;
+};
+inline std::function<InstallDigestObserver()>& installDigestObserver()
+{
+    static std::function<InstallDigestObserver()> factory;
+    return factory;
+}
+
 inline bool installCatalogItem(const CatalogItem& item, std::string& status)
 {
     if (!supportedPlaceName(item.name))
@@ -2274,7 +2311,7 @@ inline bool installCatalogItem(const CatalogItem& item, std::string& status)
         status = "Unsupported place format.";
         return false;
     }
-    if (item.size > 48ull * 1024ull * 1024ull)
+    if (item.size > VitaPlaceLimits::downloadBytes())
     {
         status = "This place is too large for the Vita downloader.";
         return false;
@@ -2300,7 +2337,7 @@ inline bool installCatalogItem(const CatalogItem& item, std::string& status)
     const std::string folder=destination.substr(0,destination.find_last_of('/'));
     sceIoMkdir(folder.c_str(),0777);
     const std::string tempPath = destination + ".download";
-    const size_t maxBytes = 48u * 1024u * 1024u;
+    const size_t maxBytes = size_t(VitaPlaceLimits::downloadBytes());
     size_t downloadedBytes = 0;
     std::string error;
     if (!downloadHasWorkingSpace(item, tempPath, error))
@@ -2321,9 +2358,10 @@ inline bool installCatalogItem(const CatalogItem& item, std::string& status)
         status = "Download rejected: " + validationError;
         return false;
     }
+    const InstallDigestObserver observer=installDigestObserver()?installDigestObserver()():InstallDigestObserver();
     if(!item.contentHash.empty()){
         const std::atomic<bool> notCancelled{false};
-        const auto digest=ArchiveIdentity::fileHash(tempPath,downloadedBytes,notCancelled);
+        const auto digest=ArchiveIdentity::fileHash(tempPath,downloadedBytes,notCancelled,observer.bytes);
         if(!ArchiveIdentity::validHash(item.contentHash)||digest!=item.contentHash){
             clearDownloadResumeState(tempPath);status="Download rejected: file does not match its archive record.";return false;
         }
@@ -2334,6 +2372,7 @@ inline bool installCatalogItem(const CatalogItem& item, std::string& status)
         return false;
     }
     clearDownloadResumeState(tempPath);
+    if(observer.committed)observer.committed(destination,downloadedBytes);
     // The bytes may now identify a different published place. Never show stale
     // runtime identity, canonical metadata or an icon from the previous install.
     clearPlaceDetailCaches(destination);

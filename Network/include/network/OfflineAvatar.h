@@ -20,4 +20,8 @@ bool restoreOfflineAvatar(Player* player);
 bool deferOfflineAvatar(const ServerReplicator* connection,const std::string& payload);
 void applyDeferredOfflineAvatar(const ServerReplicator* connection,Player* player);
 void releaseDeferredOfflineAvatar(const ServerReplicator* connection);
+// Outfits that arrived inside a player's admission window; the host applies them
+// (under the DataModel write lock) once the window has passed.
+bool hasQueuedOfflineAvatars();
+void processQueuedOfflineAvatars();
 } }

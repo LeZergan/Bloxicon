@@ -28,6 +28,8 @@ struct DetailsMedia
     unsigned long long launches=0,serverSampledAt=0,launchSince=0;
     unsigned players=0,maxPlayers=0;
     bool hosted=false,serverPublished=false,serverKnown=false,serverAvailable=false,launchesKnown=false;
+    bool assetsKnown=false;unsigned assetsDetected=0,assetsPacked=0,assetsMissing=0;
+    bool ratingKnown=false;unsigned ratingTenths=0,ratingCount=0;
 };
 
 struct DetailsMediaRequest
@@ -65,6 +67,8 @@ inline DetailsMediaRequest cachedDetailsRequest(const std::string& placePath,
         request.cached.catalogueGameId=archive->catalogueGameId;
         request.cached.uploadedBy=archive->uploadedBy;
         request.cached.testStatus=archive->vitaStatus;request.cached.testedBy=archive->testedBy;request.cached.artworkKind=archive->artworkKind;
+        request.cached.assetsKnown=archive->assetsKnown;request.cached.assetsDetected=archive->assetsDetected;request.cached.assetsPacked=archive->assetsPacked;request.cached.assetsMissing=archive->assetsMissing;
+        request.cached.ratingKnown=archive->ratingKnown;request.cached.ratingTenths=archive->ratingTenths;request.cached.ratingCount=archive->ratingCount;
         request.cached.launches=archive->launches;request.cached.launchesKnown=archive->launchesKnown;request.cached.launchScope=archive->launchScope;request.cached.launchSince=archive->launchSince;
         request.cached.artworkUrl=trustedPlaceArtworkUrl(archive->thumbnailUrl)?archive->thumbnailUrl:std::string();
         request.cached.serverStatus=archive->serverStatus;request.cached.serverKnown=archive->serverKnown;

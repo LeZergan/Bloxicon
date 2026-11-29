@@ -60,6 +60,6 @@ void showPlaceFixes(Sampler& sampler,RuntimeSettings& settings) {
         hints.draw(Design::margin,Design::promptsY,936,{{RBX::SDLK_GAMEPAD_BUTTONA,"Change"},
             {RBX::SDLK_GAMEPAD_DPADLEFT,"Adjust",RBX::SDLK_GAMEPAD_DPADRIGHT},
             {RBX::SDLK_GAMEPAD_BUTTONB,"Back"},{RBX::SDLK_GAMEPAD_BUTTONL2,"Sections",RBX::SDLK_GAMEPAD_BUTTONR2}},14);
-        vglSwapBuffers(GL_FALSE);sceKernelDelayThread(8000);
+        vglSwapBuffers(GL_FALSE); // cadence-gated: no extra sleep (input latency)
     }
 }

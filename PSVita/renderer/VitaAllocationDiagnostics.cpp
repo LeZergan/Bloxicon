@@ -20,6 +20,7 @@ extern "C" void* __real__Znwj(size_t);
 extern "C" void* __real__Znaj(size_t);
 extern "C" [[noreturn]] void __real___cxa_throw(void*, std::type_info*, void (*)(void*));
 extern "C" bool vitaReclaimGeometryScratch();
+extern "C" void vitaEarlyThrow(const std::type_info*, void*);
 
 static void recordFailure(const char* allocator, size_t bytes, void* caller)
 {
@@ -84,5 +85,6 @@ extern "C" [[noreturn]] __attribute__((noinline)) void __wrap___cxa_throw(
 {
     if (type && std::strcmp(type->name(), typeid(std::bad_alloc).name()) == 0)
         recordFailure("bad_alloc_throw", 0, __builtin_return_address(0));
+    vitaEarlyThrow(type, __builtin_return_address(0));
     __real___cxa_throw(exception, type, destroy);
 }

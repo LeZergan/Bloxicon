@@ -10,6 +10,9 @@
 #include "rbx/Memory.h"
 #include <cxxabi.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/dirent.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/sysmem.h>
 #include <set>
 #include <boost/unordered_set.hpp>
 #include "GfxCore/Device.h"
@@ -37,6 +40,8 @@
 #include "v8datamodel/GameSettings.h"
 #include "v8datamodel/GuiService.h"
 #include "v8datamodel/FriendService.h"
+#include "v8datamodel/Teams.h"
+#include "v8datamodel/Team.h"
 #include "v8datamodel/GuiObject.h"
 #include "v8datamodel/ReplicatedFirst.h"
 #include "v8datamodel/DebugSettings.h"
@@ -82,6 +87,10 @@
 #include "v8datamodel/TextLabel.h"
 #include "v8datamodel/TextService.h"
 #include "v8datamodel/PartInstance.h"
+#include "v8datamodel/DataModelMesh.h"
+#include "v8datamodel/ReplicatedStorage.h"
+#include "v8datamodel/ServerStorage.h"
+#include <map>
 #include "v8datamodel/CharacterAppearance.h"
 #include "v8datamodel/Value.h"
 #include "util/BrickColor.h"
@@ -89,6 +98,10 @@
 #include <psp2/touch.h>
 #include <psp2/net/netctl.h>
 #include "VitaRearTouch.h"
+#include "VitaBindings.h"
+#include "v8datamodel/ContextActionService.h"
+#include "VitaPrebake.h"
+#include "VitaDevice.h"
 #include "LoaderControlRouting.h"
 #include "LoaderPacks.h"
 #include "util/VitaUserGraphics.h"
@@ -122,6 +135,7 @@
 #include "VitaPlaceTransfer.h"
 #include "VitaAssetManifest.h"
 #include "PcHostRequest.h"
+#include "VitaPlatformBoost.h"
 #include "VitaFramePacing.h"
 #include "VitaExtraCoreProbe.h"
 #include "ServerSetupStatus.h"
@@ -136,6 +150,14 @@
 #include "PlaceExitGuard.h"
 #include "VitaLoadingPolicy.h"
 #include "VitaFrameMonitor.h"
+#include "VitaFatalLog.h"
+// Defined in VitaCpuCapture.cpp; read only during an opt-in capture.
+extern std::atomic<std::atomic<const char*>*> vitaCaptureFramePhase;
+// Read by the embedded core-script table (CoreScript.cpp): non-zero serves the
+// Bloxicon Vita top bar instead of the stock CoreScripts/Topbar. File scope:
+// later code sits in an anonymous namespace, which would hide the symbol.
+extern "C" { int bloxiconVitaCoreUi = 1; }
+#include "VitaMallinfoCache.h"
 #include "LoaderPlaceData.h"
 #include "GpuSceneProbe.h"
 #include "v8kernel/VitaPhysicsWorkers.h"
@@ -173,6 +195,54 @@ extern "C" int _vita_net_init(void);
 // the third native framebuffer target failed with GXM_OUT_OF_MEMORY.
 extern "C" { unsigned int _newlib_heap_size_user = 208 * 1024 * 1024; }
 
+// param.sfo requests the system's +109 MiB enlarged-memory mode (ATTRIBUTE2
+// = 12). crt0 sizes the newlib heap before any constructor runs, so pick the
+// size here from the memory actually granted: the normal budget keeps the
+// verified 208 MiB layout byte for byte, while the enlarged budget gives the
+// engine heap up to 64 MiB more and leaves the rest to vitaGL's RAM pool.
+// A process without the enlarged budget (for example an eboot-only update
+// without the new param.sfo) therefore boots exactly as before.
+static unsigned vitaHeapFreeAtInit = 0;
+// GuiService menu state read under the last frame's render lock.
+static bool vitaLastMenuOpen = false;
+static bool vitaPeopleRequestSeen = false;
+static int vitaEmoteStateSeen = -1;
+extern "C" void __real__init_vita_heap(void);
+extern "C" void __wrap__init_vita_heap(void)
+{
+    const unsigned base = 208u * 1024 * 1024;
+    const unsigned outsideHeap = 56u * 1024 * 1024; // native reserve + margin
+    const unsigned maxExtra = 64u * 1024 * 1024;
+    SceKernelFreeMemorySizeInfo memory = {};
+    memory.size = sizeof(memory);
+    if (sceKernelGetFreeMemorySize(&memory) >= 0 && memory.size_user > 0)
+    {
+        vitaHeapFreeAtInit = unsigned(memory.size_user);
+        if (vitaHeapFreeAtInit > base + outsideHeap)
+        {
+            const unsigned extra = vitaHeapFreeAtInit - base - outsideHeap;
+            _newlib_heap_size_user = base + ((extra < maxExtra ? extra : maxExtra) & ~(1024u * 1024 - 1));
+        }
+    }
+    __real__init_vita_heap();
+    // Static constructors run after this point; record an uncaught exception
+    // from any of them (main() installs the same handler again later).
+    VitaFatalLog::install();
+}
+
+// Called from __wrap___cxa_throw (VitaAllocationDiagnostics.cpp): a throw
+// before main() (static constructors) is logged with its type and a raw stack
+// scan, because nothing can catch it and libstdc++ has no unwind tables.
+extern "C" void vitaCpuCaptureStart();
+extern "C" void vitaEarlyThrow(const std::type_info* type, void* caller)
+{
+    static unsigned early = 0;
+    if (VitaFatalLog::mainStarted() || early >= 4) return;
+    ++early;
+    VitaFatalLog::record("early_throw", type ? type->name() : "?", caller);
+    VitaFatalLog::scanStack("early_throw_stack");
+}
+
 LOGGROUP(Graphics)
 LOGGROUP(DataModelJobs)
 LOGGROUP(GfxClusters)
@@ -189,6 +259,7 @@ DYNAMIC_FASTFLAG(ContentProviderHttpCaching)
 DYNAMIC_FASTFLAG(HttpZeroLatencyCaching)
 DYNAMIC_FASTFLAG(DontUseInsertServiceOnAnimLoad)
 DYNAMIC_FASTFLAG(FilteringEnabledDialogFix)
+DYNAMIC_FASTINT(MaxWaitTimeBeforeForcePacketProcessMS)
 DYNAMIC_FASTFLAGVARIABLE(VitaPerformanceLogging, false)
 DYNAMIC_FASTFLAGVARIABLE(VitaPhysicsSampling, false)
 FASTINT(RenderTextureManagerBudget)
@@ -201,30 +272,24 @@ void setVitaCpu3ContentWorkerEnabled(bool enabled);
 namespace {
 
 #include "VitaInGamePeople.inl"
+// 1.3.3: verified place caches are hashed with the SDK's optimised mbedTLS
+// SHA-256 (util/VitaSha256.h); the SDK's OpenSSL is built unoptimised.
 class VitaCacheSha256
 {
-    SHA256_CTX context;
+    RBX::VitaSha256 context;
     bool valid;
 
 public:
-    VitaCacheSha256(): valid(SHA256_Init(&context) == 1) {}
+    VitaCacheSha256(): valid(true) {}
     bool update(const void* bytes, size_t size)
     {
-        valid = valid && SHA256_Update(&context, bytes, size) == 1;
+        valid = valid && context.update(bytes, size);
         return valid;
     }
     std::string finish()
     {
-        unsigned char digest[SHA256_DIGEST_LENGTH];
-        if (!valid || SHA256_Final(digest, &context) != 1) return std::string();
-        static const char hex[] = "0123456789abcdef";
-        std::string result(sizeof(digest) * 2, '0');
-        for (size_t i = 0; i < sizeof(digest); ++i)
-        {
-            result[i * 2] = hex[digest[i] >> 4];
-            result[i * 2 + 1] = hex[digest[i] & 15];
-        }
-        return result;
+        if (!valid) return std::string();
+        return context.finishHex();
     }
 };
 
@@ -255,6 +320,10 @@ class VitaInputSampler
         ~Lock() { if (id >= 0) sceKernelUnlockMutex(id, 1); }
     };
     unsigned latchedButtons;
+    // PS TV controller L2/R2/L3/R3 (VitaInput::AuxiliaryButton bits), held
+    // and latched so a tap shorter than a render frame still reaches the game.
+    unsigned controllerAux = 0, controllerAuxLatched = 0;
+    uint64_t lastSampleUs = 0;
     std::atomic<bool> running;
     SceUID thread;
     SceCtrlData pad;
@@ -278,10 +347,20 @@ class VitaInputSampler
         SceCtrlData nextPad = {};
         nextPad.lx = nextPad.ly = nextPad.rx = nextPad.ry = 128;
         SceTouchData nextFront = {}, nextRear = {};
-        const int padResult = sceCtrlPeekBufferPositive(0, &nextPad, 1);
+        // A PS TV controller reports L2/R2/L3/R3 only through Ext2; fold it into
+        // the Vita layout (L1/R1 = the Vita's L/R) and keep the extra buttons.
+        unsigned padAux = 0;
+        const int padResult = VitaInput::isPsTv() ? sceCtrlPeekBufferPositiveExt2(0, &nextPad, 1)
+                                                  : sceCtrlPeekBufferPositive(0, &nextPad, 1);
+        // Only the sixteen physical button bits. Status bits (INTERCEPTED while a
+        // system overlay owns input, headphone, volume, power) are not presses
+        // and would otherwise hold every "wait for release" gate shut.
+        nextPad.buttons &= 0xFFFFu;
+        if (VitaInput::isPsTv()) nextPad.buttons = VitaInput::foldPsTvButtons(nextPad.buttons, padAux);
         const int frontResult = sceTouchPeek(SCE_TOUCH_PORT_FRONT, &nextFront, 1);
         const int rearResult = sceTouchPeek(SCE_TOUCH_PORT_BACK, &nextRear, 1);
         Lock lock(mutex);
+        lastSampleUs = sceKernelGetSystemTimeWide();
         acquisition.padResult = padResult;
         acquisition.frontResult = frontResult;
         acquisition.rearResult = rearResult;
@@ -294,6 +373,8 @@ class VitaInputSampler
         acquisition.observedButtons |= nextPad.buttons;
         rearButtons.sample(nextRear, rearResult > 0);
         latchedButtons |= nextPad.buttons;
+        controllerAux = padAux;
+        controllerAuxLatched |= padAux;
         bool changed = nextFront.reportNum != front.reportNum;
         for (unsigned i = 0; !changed && i < nextFront.reportNum; ++i)
             changed = nextFront.report[i].id != front.report[i].id ||
@@ -376,6 +457,21 @@ public:
     {
         Lock lock(mutex);
         rearButtons.suppress();
+        controllerAuxLatched = 0;
+    }
+
+    // After an in-game modal (keyboard, Players): drop front touches queued
+    // while it was open and report whether a finger is still on the screen,
+    // so the tap that closed it never reaches the game.
+    void discardFrontTouches()
+    {
+        Lock lock(mutex);
+        frontSamples.clear();
+    }
+    bool frontTouchDown()
+    {
+        Lock lock(mutex);
+        return front.reportNum != 0;
     }
 
     AcquisitionStats acquisitionStats()
@@ -388,6 +484,14 @@ public:
               VitaInput::RearButtonSamples* outButtons = NULL)
     {
         if (thread < 0) sample();
+        else {
+            // The 125 Hz worker normally keeps this fresh. If it has not run
+            // for 100 ms (starved or stopped), sample here so a frozen held
+            // state can never leave a screen waiting for a release forever.
+            bool stale;
+            { Lock lock(mutex); stale = sceKernelGetSystemTimeWide() - lastSampleUs > 100000; }
+            if (stale) sample();
+        }
         AcquisitionStats stats;
         {
             Lock lock(mutex);
@@ -395,6 +499,18 @@ public:
             outRear = rear;
             if (outButtons) rearButtons.consume(*outButtons);
             else rearButtons.suppress(); // Loader/loading contacts cannot leak into gameplay.
+            if (outButtons && (controllerAux || controllerAuxLatched))
+            {
+                // PS TV L2/R2/L3/R3 ride the rear-touch stream: held bits on
+                // every replayed state, plus a press for a tap that ended
+                // between frames (the release is the current state).
+                const unsigned tapped = controllerAuxLatched & ~controllerAux;
+                for (unsigned i = 0; i < outButtons->count; ++i) outButtons->values[i] |= controllerAux;
+                if (tapped && outButtons->count < VitaInput::RearButtonSamples::Capacity)
+                    outButtons->values[outButtons->count++] = controllerAux | tapped;
+                outButtons->current |= controllerAux;
+            }
+            controllerAuxLatched = 0;
             outFront.clear();
             outFront.swap(frontSamples);
             // Deliver short taps for one Roblox input step even when a render
@@ -433,6 +549,63 @@ void stage(const char* message)
     if (f) { std::fprintf(f, "%.3fs %s\n", (sceKernelGetSystemTimeWide() - start) * .000001, message); std::fclose(f); }
 }
 
+// Creates the materials and GPU programs a place's parts will need while the
+// loading screen is still up. Otherwise the first part of each material
+// variant pays program creation on the render thread mid-game; on hardware
+// that was a 0.1-0.85 s cluster rebuild whenever a game moved a stored map
+// into Workspace. Plain parts only (meshes and decals would queue texture
+// work); the most common variants go first and the pass is time-bounded.
+// Every place is treated the same way; nothing here is game specific.
+void prewarmPlaceMaterials(RBX::DataModel* dm, RBX::Graphics::VisualEngine& visual, const char* when)
+{
+    using RBX::Graphics::MaterialGenerator;
+    const uint64_t started = sceKernelGetSystemTimeWide();
+    const uint64_t budgetUs = 3000000;
+    struct Variant { RBX::PartInstance* part; unsigned flags; unsigned count; };
+    std::map<std::pair<unsigned, unsigned>, Variant> variants;
+    unsigned scanned = 0;
+    auto collect = [&](RBX::Instance* root) {
+        if (!root) return;
+        root->visitDescendants([&](const boost::shared_ptr<RBX::Instance>& child) {
+            RBX::PartInstance* part = RBX::Instance::fastDynamicCast<RBX::PartInstance>(child.get());
+            if (!part || ++scanned > 200000 || part->getTransparencyUi() >= 1) return;
+            if (part->findConstFirstChildOfType<RBX::DataModelMesh>()) return;
+            bool ignoreDecals = false;
+            const unsigned flags = MaterialGenerator::createFlags(!part->getAnchored(), part, NULL, ignoreDecals);
+            const RBX::PartMaterial material = part->getRenderMaterial();
+            const bool reflect = (material == RBX::PLASTIC_MATERIAL || material == RBX::SMOOTH_PLASTIC_MATERIAL) &&
+                part->getReflectance() > 0.015f;
+            const unsigned key = (unsigned(material) << 1) | (reflect ? 1u : 0u);
+            const unsigned cacheFlags = flags & (MaterialGenerator::Flag_CacheMask | MaterialGenerator::Flag_DisableMaterialsAndStuds);
+            Variant& v = variants.insert(std::make_pair(std::make_pair(key, cacheFlags), Variant{part, flags, 0})).first->second;
+            ++v.count;
+        });
+    };
+    collect(dm->getWorkspace());
+    collect(RBX::ServiceProvider::find<RBX::ReplicatedStorage>(dm));
+    collect(RBX::ServiceProvider::find<RBX::ServerStorage>(dm));
+    collect(RBX::ServiceProvider::find<RBX::Lighting>(dm));
+    collect(RBX::ServiceProvider::find<RBX::StarterPackService>(dm));
+    std::vector<Variant> order;
+    order.reserve(variants.size());
+    for (const auto& entry : variants) order.push_back(entry.second);
+    std::sort(order.begin(), order.end(), [](const Variant& a, const Variant& b) { return a.count > b.count; });
+    const uint64_t scannedAt = sceKernelGetSystemTimeWide();
+    unsigned created = 0, failed = 0;
+    for (const Variant& v : order)
+    {
+        if (sceKernelGetSystemTimeWide() - started >= budgetUs) break;
+        try { if (visual.getMaterialGenerator()->createMaterial(v.part, NULL, NULL, v.flags).material) ++created; else ++failed; }
+        catch (const std::exception&) { ++failed; }
+    }
+    const uint64_t finished = sceKernelGetSystemTimeWide();
+    char line[224];
+    std::snprintf(line, sizeof(line), "material prewarm %s parts %u variants %u created %u failed %u scan %.1f ms create %.1f ms",
+        when, scanned, unsigned(order.size()), created, failed, (scannedAt - started) * .001, (finished - scannedAt) * .001);
+    stage(line);
+    std::fprintf(stderr, "Vita %s\n", line);
+}
+
 // Only a successfully loaded session participates in graceful shutdown.
 // Keep the render/device objects alive until the existing process handoff.
 boost::weak_ptr<RBX::DataModel> shutdownDataModel;
@@ -442,6 +615,15 @@ struct BrowserReturn { char message[512]={}; };
 struct ServerBrowserCancelled {};
 
 void returnToBrowserAttempt(const char* stageMessage,const char* loaderMessage,bool showError,bool forceRestart);
+// 1.3: the in-game frame monitor, so leaving a game (which redraws its own
+// status screen while BindToClose callbacks, saves and disconnects finish) is
+// labelled as a modal wait. Player logs showed 98 "input sample" stalls from
+// 19 players that were really place exits.
+VitaFrameMonitor* activeFrameMonitor = NULL;
+struct ActiveFrameMonitorScope {
+    explicit ActiveFrameMonitorScope(VitaFrameMonitor& monitor) { activeFrameMonitor = &monitor; }
+    ~ActiveFrameMonitorScope() { activeFrameMonitor = NULL; }
+};
 
 void returnToBrowser(const char* stageMessage,const char* loaderMessage,bool showError=false,bool forceRestart=false)
 {
@@ -524,6 +706,12 @@ void returnToBrowserAttempt(const char* stageMessage,const char* loaderMessage,b
     }
     GpuSceneProbe::enable(false);
     stage(stageMessage);
+    if (activeFrameMonitor) *activeFrameMonitor = "modal: returning to games";
+    const uint64_t exitStarted = sceKernelGetSystemTimeWide();
+    struct ExitTimer { uint64_t start; const char* reason; ~ExitTimer() {
+        std::fprintf(stderr, "Vita place exit ms=%llu reason=%s\n",
+            static_cast<unsigned long long>((sceKernelGetSystemTimeWide() - start) / 1000), reason ? reason : "-"); } }
+        exitTimer{exitStarted, stageMessage};
     RBX::Graphics::ContextGL::setVitaSwapPacing(false,true);
     // Fill the display queue before blocking teardown; an unpainted backbuffer
     // must never become the transition screen.
@@ -619,6 +807,16 @@ void returnToBrowserAttempt(const char* stageMessage,const char* loaderMessage,b
 
     // Do this after original close callbacks and durable saves. A diagnostic
     // failure must never prevent recovery, especially under memory pressure.
+    // With diagnostics on it re-reads the whole original; say so instead of
+    // leaving the previous "...0s" frame on screen while it runs.
+    if (forceRestart) {
+        try {
+            for(unsigned frame=0;frame<2;++frame) {
+                VitaBrowser::drawLoaderStatusScreen("MY GAMES","Returning to your games","Checking original game files...");
+                vglSwapBuffers(GL_FALSE);
+            }
+        } catch(...) {}
+    }
     VitaOriginalIntegrity::finishSafely("exit-prepared");
     if (!forceRestart) {
         BrowserReturn returned;
@@ -673,6 +871,7 @@ void returnToBrowserAttempt(const char* stageMessage,const char* loaderMessage,b
 void applyRuntimeSettings(const VitaBrowser::RuntimeSettings& runtimeSettings)
 {
     RBX::vitaOfficialChatButton()=runtimeSettings.showChatButton;
+    bloxiconVitaCoreUi = runtimeSettings.ingameInterface == 0 ? 1 : 0;
     DFInt::VitaViewDistanceOverride = runtimeSettings.renderDistance;
     RBX::vitaWorldTextureSize().store(runtimeSettings.textureQuality);
     RBX::vitaPostEffects().store(runtimeSettings.postEffects);
@@ -809,26 +1008,66 @@ void setLoadingUiMessage(RBX::DataModel* dataModel, const std::string& message)
         guiService->setUiMessage(RBX::GuiService::UIMESSAGE_INFO, message);
 }
 
-uint64_t placeFileFingerprint(const std::string& path)
+// 1.3.3: the fingerprint (FNV-1a 64 of every byte) and the SHA-256 come from
+// one read and are remembered by path, size and modification time
+// (VitaOriginalIntegrity::identify). Every multiplayer launch used to read
+// the whole game for this, unlogged and without progress, before the join
+// read it a second time for the SHA-256.
+uint64_t placeFileFingerprint(const std::string& path,
+                              const VitaOriginalIntegrity::Progress& progress = VitaOriginalIntegrity::Progress())
 {
-    std::ifstream input(path.c_str(), std::ios::binary);
-    if (!input)
+    if (!VitaBrowser::fileExists(path))
         throw std::runtime_error("Could not read selected place for multiplayer");
-    uint64_t hash = 1469598103934665603ULL;
-    char buffer[32 * 1024];
-    while (input)
-    {
-        input.read(buffer, sizeof(buffer));
-        const std::streamsize count = input.gcount();
-        for (std::streamsize i = 0; i < count; ++i)
-        {
-            hash ^= static_cast<unsigned char>(buffer[i]);
-            hash *= 1099511628211ULL;
-        }
-    }
-    if (!input.eof())
+    const auto identity = VitaOriginalIntegrity::identify(path, progress);
+    if (!identity.ok)
         throw std::runtime_error("Could not fingerprint selected place");
-    return hash;
+    if (identity.ms >= 1000)
+        std::fprintf(stderr, "Vita place fingerprint read bytes=%llu ms=%.0f mb_s=%.1f\n",
+            identity.bytes, identity.ms, identity.ms > 0 ? identity.bytes / 1048576.0 / (identity.ms * .001) : 0.0);
+    return identity.fnv;
+}
+
+// 1.3.3: Discover installs check every byte against the archive record; the
+// same read now also yields the SHA-256 and fingerprint, remembered for the
+// installed file once it is committed (see VitaBrowser::installCatalogItem).
+void installCatalogDigestObserver()
+{
+    VitaBrowser::installDigestObserver() = [] {
+        struct State {
+            RBX::VitaSha256 sha;
+            uint64_t fnv = 1469598103934665603ULL;
+            unsigned long long bytes = 0;
+            bool good = true;
+        };
+        auto state = std::make_shared<State>();
+        VitaBrowser::InstallDigestObserver observer;
+        observer.bytes = [state](const char* data, size_t size) {
+            if (!state->good) return;
+            state->good = state->sha.update(data, size);
+            uint64_t h = state->fnv;
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < size; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+            state->fnv = h;
+            state->bytes += size;
+        };
+        observer.committed = [state](const std::string& path, unsigned long long size) {
+            if (!state->good || !state->bytes || state->bytes != size) return;
+            VitaOriginalIntegrity::Identity identity;
+            identity.bytes = size;
+            identity.fnv = state->fnv;
+            identity.sha256 = state->sha.finishHex();
+            identity.ok = !identity.sha256.empty();
+            if (VitaOriginalIntegrity::rememberIdentity(path, identity))
+                std::fprintf(stderr, "Vita install digests remembered bytes=%llu\n", size);
+        };
+        return observer;
+    };
+}
+
+std::string checkingFilesMessage(unsigned long long done, unsigned long long total)
+{
+    return total ? "Checking game files... " + std::to_string(std::min<unsigned long long>(99, done * 100 / total)) + "%"
+                 : std::string("Checking game files...");
 }
 
 std::string placeFileDisplayName(const std::string& path)
@@ -956,6 +1195,7 @@ bool installServerPlace(VitaInputSampler& sampler,const VitaBrowser::RuntimeSett
     }
     VitaOwnedTransferPath originalStage(uniqueTransferPath(destination,".download"));
     const std::string& temporary=originalStage.path;
+    VitaOriginalIntegrity::Identity receivedIdentity;
     const std::string title=VitaBrowser::loaderDisplayText(host.advertisement.placeName);
     const auto progress=[&](uint64_t received,uint64_t total) {
         SceCtrlData pad={};SceTouchData rear={};std::deque<SceTouchData> touches;sampler.read(pad,touches,rear);pad.buttons=VitaInput::menuButtons(pad.buttons,SCE_CTRL_CROSS,SCE_CTRL_CIRCLE,settings.acceptCircle);
@@ -969,7 +1209,11 @@ bool installServerPlace(VitaInputSampler& sampler,const VitaBrowser::RuntimeSett
         if(!session.receiveFile(host,0,temporary,progress,error)) return false;
         originalStage.owned=true;
         bool verified=false;
-        try { verified=placeFileFingerprint(temporary)==host.advertisement.placeHash; } catch(...) {}
+        try {
+            receivedIdentity=VitaOriginalIntegrity::identifyFull(temporary,[&](unsigned long long done,unsigned long long total){
+                VitaBrowser::drawLoaderStatusScreen("INSTALLING GAME",title,checkingFilesMessage(done,total));vglSwapBuffers(GL_FALSE);});
+            verified=receivedIdentity.ok&&receivedIdentity.fnv==host.advertisement.placeHash;
+        } catch(...) {}
         if(!verified || !VitaBrowser::looksLikeRobloxPlaceFile(temporary,error)) {
             sceIoRemove(temporary.c_str());if(error.empty()) error="The received game could not be verified.";return false;
         }
@@ -985,6 +1229,9 @@ bool installServerPlace(VitaInputSampler& sampler,const VitaBrowser::RuntimeSett
         }
         originalStage.owned=false;
         VitaBrowser::writeInstallMetadata(destination,VitaBrowser::CatalogItem(filename,"",0,false,"SERVER"),VitaBrowser::fileSize(destination));
+        // The verification read above already produced both digests of these
+        // exact bytes: the first join does not read the game again.
+        VitaOriginalIntegrity::rememberIdentity(destination,receivedIdentity);
     }
     placePath=destination;return true;
 }
@@ -1052,7 +1299,7 @@ bool connectNearbyVita(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
         if (directions && (directions != oldDirections || now >= repeatAt))
         {
             pressed |= directions;
-            repeatAt = now + (directions != oldDirections ? 330000 : 130000);
+            repeatAt = now + (directions != oldDirections ? 260000 : 80000);
         }
         if (!directions) repeatAt = 0;
         previous = pad.buttons;
@@ -1212,8 +1459,10 @@ bool connectNearbyVita(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
         VitaBrowser::uiText(12,94,
             std::to_string(hosts.size()) + (hosts.size() == 1 ? " server" : " servers"),
             VitaBrowser::kUiMuted, 18, 572);
-        VitaBrowser::uiRoundRect(592,60,356,44,10,VitaBrowser::kUiPanel);
-        VitaBrowser::uiText(604,70, "Custom servers", VitaBrowser::kUiText, 22, 332, true);
+        // A real button: tap it or press Square.
+        VitaBrowser::uiButtonRect({592,60,356,44});
+        {const float w=std::ceil(VitaBrowser::loaderFont().measure("Custom servers",20,120,true));
+         VitaBrowser::uiText(592+(356-w)*.5f,71,"Custom servers",VitaBrowser::Design::focus,20,w,true);}
         if (hosts.empty())
         {
             VitaBrowser::uiRoundRect(12,128,572,288,10,VitaBrowser::kUiPanel);
@@ -1234,11 +1483,15 @@ bool connectNearbyVita(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
                 VitaAdhoc::privateServerText(hosts[i].advertisement.hostName));
             VitaBrowser::uiTextEllipsized(24, y + 7, serverName,
                 VitaBrowser::kUiText, 20, 548, i == selected);
+            // The host advertises "RESTARTING in <N>s - joins paused" in the
+            // place text while a restart is pending (older clients show it as is).
+            const bool restarting=hosts[i].advertisement.placeName.compare(0,10,"RESTARTING")==0;
             VitaBrowser::uiTextEllipsized(24, y + 32,
+                restarting ? "Restarting soon  /  " + VitaBrowser::loaderDisplayText(hosts[i].advertisement.placeName) :
                 std::string(hosts[i].advertisement.onDemand ? "Host available" :
                     compatible ? "Ready to join" : "Install and join") + "  /  " +
                 VitaBrowser::loaderDisplayText(hosts[i].advertisement.placeName),
-                VitaBrowser::kUiMuted, 18, 548);
+                restarting ? VitaBrowser::Design::warning : VitaBrowser::kUiMuted, 18, 548);
         }
         VitaBrowser::uiRoundRect(592,128,356,288,10,VitaBrowser::kUiPanel);
         if (hosts.empty())
@@ -1356,7 +1609,7 @@ void showActiveServers(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
         unsigned pressed=pad.buttons & ~previous;
         const auto now=sceKernelGetSystemTimeWide();
         const unsigned directions=pad.buttons & (SCE_CTRL_UP|SCE_CTRL_DOWN);
-        if(directions && (directions!=(previous & (SCE_CTRL_UP|SCE_CTRL_DOWN)) || now>=repeatAt)) { pressed|=directions; repeatAt=now+200000; }
+        if(directions && (directions!=(previous & (SCE_CTRL_UP|SCE_CTRL_DOWN)) || now>=repeatAt)) { pressed|=directions; repeatAt=now+(directions!=(previous & (SCE_CTRL_UP|SCE_CTRL_DOWN))?260000:90000); }
         if(!directions) repeatAt=0;
         previous=pad.buttons;
         sceTouchPeek(SCE_TOUCH_PORT_FRONT,&touch,1);
@@ -1469,8 +1722,10 @@ void showActiveServers(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
         VitaBrowser::uiText(484,88,std::to_string(hosts.size())+
             (insidePlace?(hosts.size()==1?" server":" servers"):(hosts.size()==1?" game":" games")),
             VitaBrowser::kUiMuted,15,102);
-        VitaBrowser::uiRoundRect(592,60,356,44,VitaBrowser::Design::controlRadius,VitaBrowser::Design::surface);
-        VitaBrowser::uiText(604,70,"Refresh servers",VitaBrowser::kUiText,22,310,true);
+        // A real button: tap it or press Triangle.
+        VitaBrowser::uiButtonRect({592,60,356,44});
+        {const float w=std::ceil(VitaBrowser::loaderFont().measure("Refresh servers",20,120,true));
+         VitaBrowser::uiText(592+(356-w)*.5f,71,"Refresh servers",VitaBrowser::Design::focus,20,w,true);}
         if(hosts.empty()) {
             VitaBrowser::uiRoundRect(12,112,572,328,10,VitaBrowser::kUiPanel);
             VitaBrowser::uiText(42,132,availableHosts?
@@ -1491,7 +1746,7 @@ void showActiveServers(VitaInputSampler& sampler, const VitaBrowser::RuntimeSett
                 std::to_string(ad.playersUsed)+" / "+std::to_string(ad.playersLimit)+" players  |  "+
                 VitaAdhoc::serverPingText(hosts[i].pingMs,hosts[i].pingKnown):
                 (ad.rosterKnown?std::to_string(ad.playerNames.size())+" players":"Players will appear here")):
-                std::to_string(folder->servers)+" servers / "+(folder->rosterKnown?std::to_string(folder->players)+" players":"waiting for players");
+                std::to_string(folder->servers)+(folder->servers==1?" server / ":" servers / ")+(folder->rosterKnown?std::to_string(folder->players)+" players":"waiting for players");
             VitaBrowser::uiTextEllipsized(24,top+43,info,VitaBrowser::kUiMuted,18,548);
         }
         VitaBrowser::uiRoundRect(592,112,356,328,10,VitaBrowser::kUiPanel);
@@ -1561,6 +1816,29 @@ void auditLoadedPlace(RBX::DataModel* dm, const char* phase)
 
 std::string currentPlaceDataRoot;
 
+// 1.2.1 load speed: each lookup, create or rename inside the large flat
+// ux0:/data/Bloxicon/assets folder scans that directory on Vita storage
+// (~66 ms). The checked install did four (stat, create temp, rename), so a
+// 466-asset place took 173 s in player logs. For a file the directory listing
+// shows as absent: verify the bytes in memory, write them in a small staging
+// folder, then one rename. Any failure falls back to the full checked install.
+bool installEmbeddedAssetFast(const std::string& id,const std::string& digest,const std::string& bytes,const std::string& target)
+{
+    if(bytes.empty()||bytes.size()>16u*1024u*1024u)return false;
+    VitaCacheSha256 hash;
+    if(!hash.update(bytes.data(),bytes.size())||hash.finish()!=digest)return false;
+    static bool stagingReady=false;
+    const char* stagingDir="ux0:/data/Bloxicon/system/asset-staging";
+    if(!stagingReady){sceIoMkdir(stagingDir,0777);stagingReady=true;}
+    const std::string staged=std::string(stagingDir)+"/"+id+".embedded-staged";
+    FILE* output=std::fopen(staged.c_str(),"wb");
+    if(!output)return false;
+    const bool written=std::fwrite(bytes.data(),1,bytes.size(),output)==bytes.size();
+    const bool closed=std::fclose(output)==0;
+    if(!written||!closed||sceIoRename(staged.c_str(),target.c_str())<0){sceIoRemove(staged.c_str());return false;}
+    return true;
+}
+
 void prepareEmbeddedPlaceContent(RBX::DataModel* dm)
 {
     // Opt-in place metadata. Original places retain their existing behavior.
@@ -1592,10 +1870,32 @@ void prepareEmbeddedPlaceContent(RBX::DataModel* dm)
         }
     sceIoMkdir("ux0:/data/Bloxicon/assets",0777);
     unsigned installed=0,existing=0,rejected=0;
+    // Assets this console already installed and verified are trusted by
+    // (size, modification time, digest) instead of being re-read and hashed
+    // on every launch. Anything else takes the full checked install.
+    VitaVerifiedAssetIndex index;index.file="ux0:/data/Bloxicon/assets/embedded.idx";index.load();
+    index.scan("ux0:/data/Bloxicon/assets");
+    struct SaveIndex {VitaVerifiedAssetIndex& index;~SaveIndex(){index.save();}} saveIndex{index};
+    const uint64_t installStarted=sceKernelGetSystemTimeWide();
     for(const auto& child:*children)
         if(auto blob=RBX::Instance::fastDynamicCast<RBX::BinaryStringValue>(child.get())) {
-            const auto result=RBX::VitaEmbeddedAssetBundle::install<VitaCacheSha256>(
-                "ux0:/data/Bloxicon/assets",child->getName(),blob->getValue().value());
+            std::string id,digest;
+            const bool named=RBX::VitaEmbeddedAssetBundle::parseName(child->getName(),id,digest);
+            const std::string target="ux0:/data/Bloxicon/assets/"+id;
+            RBX::VitaEmbeddedAssetBundle::Result result;
+            if(named && index.trustedKey(id,digest,target))result=RBX::VitaEmbeddedAssetBundle::AlreadyPresent;
+            else if(named && index.knownAbsent(id) && installEmbeddedAssetFast(id,digest,blob->getValue().value(),target)) {
+                // 1.2.1: absent per the directory listing; staged outside the
+                // large assets folder and moved in with one rename.
+                result=RBX::VitaEmbeddedAssetBundle::Installed;
+                index.recordKey(id,digest,target);
+            }
+            else {
+                result=RBX::VitaEmbeddedAssetBundle::installLean<VitaCacheSha256>(
+                    "ux0:/data/Bloxicon/assets",child->getName(),blob->getValue().value());
+                if(named && (result==RBX::VitaEmbeddedAssetBundle::Installed||result==RBX::VitaEmbeddedAssetBundle::AlreadyPresent))
+                    index.recordKey(id,digest,target);
+            }
             if(result==RBX::VitaEmbeddedAssetBundle::Installed)++installed;
             else if(result==RBX::VitaEmbeddedAssetBundle::AlreadyPresent)++existing;
             else ++rejected;
@@ -1603,8 +1903,9 @@ void prepareEmbeddedPlaceContent(RBX::DataModel* dm)
             // Release packaged bytes before Lua, rendering and audio start.
             blob->setValue(RBX::BinaryString());
         }
-    std::fprintf(stderr,"Embedded assets installed=%u existing=%u rejected=%u bytes=%u view=%d\n",
-        installed,existing,rejected,unsigned(total),int(DFInt::VitaViewDistanceOverride));
+    std::fprintf(stderr,"Embedded assets installed=%u existing=%u rejected=%u bytes=%u view=%d ms=%.1f\n",
+        installed,existing,rejected,unsigned(total),int(DFInt::VitaViewDistanceOverride),
+        double(sceKernelGetSystemTimeWide()-installStarted)/1000.0);
     bundle->setParent(NULL);
     if(localContentOnly && rejected==0 && installed+existing>0) {
         RBX::VitaBundledContentPolicy::set(true);
@@ -1668,6 +1969,37 @@ bool cacheableMetadataOnlySource(const RBX::LoadDiagnostics::Report& report)
     return true;
 }
 
+// 1.2.1 load speed: the verified binary cache was re-hashed in full on every
+// load (tens of MB). If the cache file still has the size and modification
+// time recorded after its last full verification, and that verification
+// matched the manifest's SHA-256, reuse it (header/footer still checked).
+VitaPlaceCache::LoadResult loadVerifiedPlaceCache(const std::string& cachePath,
+                                                  const std::string& metaPath,
+                                                  const std::string& key)
+{
+    VitaPlaceCache::Manifest expected;
+    {
+        std::ifstream meta(metaPath.c_str(), std::ios::binary);
+        if (!VitaPlaceCache::readManifest(meta, key, expected)) return {};
+    }
+    const auto before = VitaOriginalIntegrity::stamp(cachePath);
+    const std::string stampKey = before.ok ? VitaOriginalIntegrity::stampKey(cachePath, before) + "|cache" : std::string();
+    std::string remembered;
+    if (before.ok && before.bytes == expected.bytes &&
+        VitaOriginalIntegrity::cachedLine(VitaOriginalIntegrity::streamCachePath(), stampKey, remembered) &&
+        remembered == expected.sha256)
+    {
+        std::ifstream cache(cachePath.c_str(), std::ios::binary);
+        if (cache && VitaPlaceCache::validEnvelope(cache, expected.bytes))
+            return {VitaPlaceCache::LoadState::Hit, "verified binary cache hit (unchanged since last check)"};
+    }
+    auto result = VitaPlaceCache::loadStream<VitaCacheSha256>(cachePath, metaPath, key);
+    if (result.state == VitaPlaceCache::LoadState::Hit && before.ok &&
+        VitaOriginalIntegrity::stamp(cachePath).same(before))
+        VitaOriginalIntegrity::rememberLine(VitaOriginalIntegrity::streamCachePath(), stampKey, expected.sha256);
+    return result;
+}
+
 boost::shared_ptr<RBX::DataModel> loadPlace(const char* path,
                                            const LoadingProgress& progress = LoadingProgress(),
                                            bool vitaListenHost = false)
@@ -1701,7 +2033,10 @@ boost::shared_ptr<RBX::DataModel> loadPlace(const char* path,
     // Roblox's native binary format after its first successful load. The map
     // remains side-loaded and the key automatically rejects stale caches.
     const auto& audited = VitaOriginalIntegrity::current().beginStream(
-        path,file,static_cast<size_t>(size),!nativeBinary);
+        path,file,static_cast<size_t>(size),!nativeBinary,
+        [&](unsigned long long done, unsigned long long total) {
+            if (progress) progress(checkingFilesMessage(done, total).c_str());
+        });
     if (!audited.ok) throw std::runtime_error("Could not verify complete original place before loading");
     const std::string cacheKey = nativeBinary ? std::string() :
         VitaPlaceCache::sourceKey(static_cast<size_t>(size),audited.sourceHash);
@@ -1713,8 +2048,7 @@ boost::shared_ptr<RBX::DataModel> loadPlace(const char* path,
         sceIoMkdir("ux0:/data/Bloxicon/system/place-cache", 0777);
         VitaBrowser::recoverAtomicTarget(cachePath);
         VitaBrowser::recoverAtomicTarget(cacheMetaPath);
-        cacheResult = VitaPlaceCache::loadStream<VitaCacheSha256>(
-            cachePath, cacheMetaPath, cacheKey);
+        cacheResult = loadVerifiedPlaceCache(cachePath, cacheMetaPath, cacheKey);
     }
     // Bring the previous single-slot cache forward without parsing the XML
     // again or serializing a second time. It is only accepted after the same
@@ -2032,16 +2366,12 @@ void applyConfiguredAvatarBodyColors(RBX::Instance* character, const VitaBrowser
 
 static VitaBootSplash bootSplash;
 
-static int showRuntimePackSetup()
+static int showSetupMessage(const char* message)
 {
     if (psvDebugScreenInit() < 0) return 1;
     if (auto* font = psvDebugScreenScaleFont2x(psvDebugScreenGetFont()))
         psvDebugScreenSetFont(font);
-    psvDebugScreenPuts("\n\n\n   Bloxicon needs its runtime pack\n\n"
-        "   Copy the kit's data folder into ux0:/.\n"
-        "   Check for ux0:/data/Bloxicon/runtime.pac.\n"
-        "   Replace it from the ZIP if it is damaged.\n\n"
-        "   Press Circle to close, then reopen Bloxicon.");
+    psvDebugScreenPuts(message);
     bool released = false;
     for (;;)
     {
@@ -2053,6 +2383,35 @@ static int showRuntimePackSetup()
         }
         sceKernelDelayThread(16000);
     }
+}
+
+static int showRuntimePackSetup()
+{
+    return showSetupMessage("\n\n\n   Bloxicon needs its runtime pack\n\n"
+        "   Copy the kit's data folder into ux0:/.\n"
+        "   Check for ux0:/data/Bloxicon/runtime.pac.\n"
+        "   Replace it from the ZIP if it is damaged.\n\n"
+        "   Press Circle to close, then reopen Bloxicon.");
+}
+
+// The engine and vitaGL's fixed-function pipeline compile GLSL at runtime
+// through SceShaccCg. Without the compiler every shader cache miss returns no
+// program and vitaGL copies from a null pointer during the first loader frame.
+// These are the two locations vitaGL's start_shader_compiler() loads from.
+static bool vitaShaderCompilerInstalled()
+{
+    SceIoStat stat = {};
+    return sceIoGetstat("ur0:data/libshacccg.suprx", &stat) >= 0 ||
+        sceIoGetstat("ur0:data/external/libshacccg.suprx", &stat) >= 0;
+}
+
+static int showShaderCompilerSetup()
+{
+    return showSetupMessage("\n\n\n   Bloxicon needs the Vita shader compiler\n\n"
+        "   ur0:data/libshacccg.suprx is missing.\n"
+        "   Install it with ShaRKBR33D (or copy the\n"
+        "   extracted file to ur0:data/), then reboot.\n\n"
+        "   Press Circle to close, then reopen Bloxicon.");
 }
 
 extern "C" void vita_loader_first_frame(void)
@@ -2068,16 +2427,24 @@ extern "C" void vita_loader_first_frame(void)
 
 int main()
 {
+    VitaFatalLog::mainStarted() = true;
+    vitaCpuCaptureStart();
     // Establish the render thread's exception state while its heap is healthy.
     // Lock cancellation during OOM must not allocate GCC's per-thread state.
     auto* volatile exceptionState = __cxxabiv1::__cxa_get_globals();
     (void)exceptionState;
+    // Quiet exits (uncaught exception, abort, exit) leave no core dump.
+    VitaFatalLog::install();
     // Pool exhaustion must follow the same bad_alloc recovery path as other
     // allocations. The desktop default deliberately aborts the whole process.
     RBX::roblox_allocator::crashOnAllocationFailure = false;
+    // Before the runtime pack is read, so its index and assets use the faster path.
+    VitaPlatformBoost::requestPerformanceClocks();
+    VitaPlatformBoost::loadStorageTurbo();
     const char* runtimePack="ux0:/data/Bloxicon/runtime.pac";
     const bool packedRuntime=mountVitaRuntimePack(runtimePack);
     if (!packedRuntime) return showRuntimePackSetup();
+    if (!vitaShaderCompilerInstalled()) return showShaderCompilerSetup();
     bootSplash.start();
     sceIoMkdir("ux0:/data/Bloxicon/places",0777);
     sceIoMkdir("ux0:/data/Bloxicon/system",0777);
@@ -2089,15 +2456,31 @@ int main()
     try{VitaAccount::recoverGuest();}catch(const std::exception& e){std::fprintf(stderr,"Account avatar recovery: %s\n",e.what());}
     // Returning to the loader launches a fresh process. Retain the last game's
     // errors before the new loader truncates its own stderr file.
-    if(VitaLoaderDiagnostics::detailed().load(std::memory_order_relaxed)){
+    // v1.2: log collection (default ON) also keeps the session's stderr so the
+    // loader can send it after a game; Performance logs adds detail on top.
+    VitaLogUpload::enabled().store(runtimeSettings.logCollection);
+    if(VitaLoaderDiagnostics::detailed().load(std::memory_order_relaxed)||runtimeSettings.logCollection){
+        VitaLoaderDiagnostics::ensureDirectory();
+        // Keep a session that was never sent (no network last time) as
+        // unsent-<n>.log instead of overwriting it.
+        if(runtimeSettings.logCollection)VitaLogUpload::keepUnsentPrevious();
         std::remove("ux0:/data/Bloxicon/system/logs/stderr.previous.log");
-        std::rename("ux0:/data/Bloxicon/system/logs/stderr.log",
-            "ux0:/data/Bloxicon/system/logs/stderr.previous.log");
+        // The previous process can still be closing its log for a moment
+        // after it launched this one. Retry briefly instead of truncating it.
+        for(unsigned attempt=0;attempt<20;++attempt){
+            if(std::rename("ux0:/data/Bloxicon/system/logs/stderr.log",
+                "ux0:/data/Bloxicon/system/logs/stderr.previous.log")==0)break;
+            SceIoStat existing{};
+            if(sceIoGetstat("ux0:/data/Bloxicon/system/logs/stderr.log",&existing)<0)break;
+            sceKernelDelayThread(100000);
+        }
         if(std::freopen("ux0:/data/Bloxicon/system/logs/stderr.log", "w", stderr)){
             static char stderrBuffer[64 * 1024];
             std::setvbuf(stderr, stderrBuffer, _IOLBF, sizeof(stderrBuffer));
         }
     }
+    std::fprintf(stderr, "Vita Boot memory free_at_heap_init %u heap %u MiB\n",
+        vitaHeapFreeAtInit, _newlib_heap_size_user / (1024u * 1024));
     const int netInitResult = _vita_net_init();
     if (netInitResult < 0)
     {
@@ -2105,6 +2488,14 @@ int main()
                      static_cast<unsigned int>(netInitResult));
         // Local content, input and rendering remain usable. Online entry
         // points report their own initialization failure and can be retried.
+    }
+    VitaPlatformBoost::startWatchdog();
+    VitaPlatformBoost::writeBootReport(vitaHeapFreeAtInit, _newlib_heap_size_user);
+    std::fprintf(stderr, "Vita storage turbo: %s\n", VitaPlatformBoost::storageStatus());
+    {
+        const auto& cb = VitaPlatformBoost::clocksBefore(); const auto& cg = VitaPlatformBoost::clocksAfter();
+        std::fprintf(stderr, "Vita clocks before %d/%d/%d/%d granted %d/%d/%d/%d (cpu/bus/gpu/xbar MHz)\n",
+            cb.arm, cb.bus, cb.gpu, cb.xbar, cg.arm, cg.bus, cg.gpu, cg.xbar);
     }
     FLog::Graphics = runtimeSettings.performanceLogging ? 1 : 0;
     FLog::DataModelJobs = 0;
@@ -2127,7 +2518,16 @@ int main()
     DFFlag::HttpZeroLatencyCaching = false;
     DFFlag::DontUseInsertServiceOnAnimLoad = true;
     DFFlag::FilteringEnabledDialogFix = true;
+    // Replicator ProcessPackets keeps a per-step time budget and only drains the
+    // packets whose wait exceeds this. The source default 0 made every step drain
+    // everything under the DataModel write lock: 200-900 ms hitches on busy
+    // servers and map changes. A map-change burst arrives almost at once, so the
+    // window must be long enough for the per-step budget to work through it;
+    // 1 s caps replication latency while keeping frames.
+    DFInt::MaxWaitTimeBeforeForcePacketProcessMS = 1000;
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    if (VitaInput::isPsTv()) sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+    std::fprintf(stderr, "Vita device: %s\n", VitaInput::isPsTv() ? "PS TV (controller L2/R2/L3/R3 enabled)" : "PS Vita");
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     // Front touch remains ordinary GUI/world input. Rear quadrants supply the
     // missing controller controls; held loader/IME contacts require a fresh lift.
@@ -2165,6 +2565,7 @@ int main()
         applyRuntimeSettings(runtimeSettings);
         RBX::DebugSettings::singleton(); RBX::PhysicsSettings::singleton();
         stage("content setup");
+        installCatalogDigestObserver();
         VitaBrowser::packResults().push_back({runtimePack,packedRuntime});
         for(const char* group:{"essential","additions"}) {
             if(vita_runtime_pack_has_file(VitaAvatar::offlineCataloguePath(group).c_str()))continue;
@@ -2272,7 +2673,11 @@ int main()
                 return;
 
             ensureRobloxNetworkingInitialized();
-            multiplayerPlaceHash = placeFileFingerprint(placePath);
+            multiplayerPlaceHash = placeFileFingerprint(placePath, [&](unsigned long long done, unsigned long long total) {
+                VitaBrowser::drawLoaderStatusScreen(launchMode == VitaBrowser::LaunchAdhocHost ? "STARTING HOST" : "JOINING SERVER",
+                    placeFileDisplayName(placePath), checkingFilesMessage(done, total));
+                vglSwapBuffers(GL_FALSE);
+            });
             adhocSession.reset(new VitaAdhoc::Session([&]() {
                 VitaBrowser::drawLoaderStatusScreen("MULTIPLAYER CONNECTION",
                     placeFileDisplayName(placePath), "Connecting to the session...");
@@ -2320,6 +2725,13 @@ int main()
         settings.setLoading(false);
         RBX::Graphics::VisualEngine& visual=acquireVisual();
         VitaFrameMonitor activeFramePhase("scene initialization");
+        ActiveFrameMonitorScope activeFrameMonitorScope(activeFramePhase);
+        // Opt-in CPU capture samples the frame phase; detach before the
+        // monitor goes out of scope.
+        struct FramePhaseExport {
+            explicit FramePhaseExport(std::atomic<const char*>* source) { vitaCaptureFramePhase.store(source); }
+            ~FramePhaseExport() { vitaCaptureFramePhase.store(nullptr); }
+        } framePhaseExport(activeFramePhase.phaseSource());
         RBX::VitaJobMonitorScope renderJobMonitor("Render main");
         try
         {
@@ -2336,7 +2748,9 @@ int main()
         {
             VitaBrowser::LocalPreviews::service().pause();
             if (launchMode == VitaBrowser::LaunchAdhocJoin)
-                VitaOriginalIntegrity::current().begin(placePath);
+                VitaOriginalIntegrity::current().begin(placePath, [&](unsigned long long done, unsigned long long total) {
+                    loadProgress(checkingFilesMessage(done, total).c_str());
+                });
             try
             {
                 dm = launchMode == VitaBrowser::LaunchAdhocJoin
@@ -2344,6 +2758,13 @@ int main()
                     : loadPlace(placePath.c_str(), loadProgress,
                         launchMode == VitaBrowser::LaunchAdhocHost);
                 shutdownDataModel = dm;
+                // v1.2 shared shader cache: bind this session to the place
+                // and fetch the place's known programs while it loads.
+                {
+                    const std::string placeSha = VitaOriginalIntegrity::current().sha256();
+                    VitaPrebake::beginSession(placeSha);
+                    try { VitaPrebake::prefetch(VitaAccount::origin(), placeSha); } catch (...) {}
+                }
             }
             catch (const VitaLoadLifecycle::CleanupFailed& error)
             {
@@ -2422,6 +2843,7 @@ int main()
         const std::string gamePlayerName=accountPlayer?gameAccount.username:runtimeSettings.username;
         if(accountPlayer)localPlayerUserId=gameAccount.userId;
         std::atomic<bool> returnToLoaderRequested(false);
+        RBX::BloxiconPasses::setClientPlace(VitaBrowser::placeDataKey(placePath)+(launchMode==VitaBrowser::LaunchSolo?":s":":o"),placeFileDisplayName(placePath));
         RBX::VitaBadges::setPlace(placeFileDisplayName(placePath), dm->getPlaceID(), gamePlayerName,
             accountPlayer ? RBX::VitaBadges::accountProfile(gameAccount.account) : std::string());
         rbx::signals::scoped_connection networkBadges;
@@ -2576,6 +2998,7 @@ int main()
         const bool frameBudgetLogging = runtimeSettings.performanceLogging ||
             std::ifstream("ux0:/data/Bloxicon/system/frame-budget.enabled").good();
         RBX::vitaSlowJobLogging().store(frameBudgetLogging, std::memory_order_release);
+        activeFramePhase.enablePhaseTiming(frameBudgetLogging);
         unsigned perfFrames = 0;
         unsigned slowFrames = 0;
         double perfSeconds = 0;
@@ -2608,10 +3031,27 @@ int main()
         VitaLoading::ScreenWatch authoredLoadingWatch;
         uint64_t simulationStartTime = 0;
         unsigned loggedButtons = 0;
-        bool chatShortcutArmed = true;
-        bool communityShortcutArmed = true;
+        // v1.2 in-game action bindings (Settings > Controls).
+        VitaBindings::Trigger quickChatTrigger, shiftLockTrigger, playersTrigger, emoteTrigger;
+        // 1.3 emote ring (generated top bar): -1 closed, 0 open, 1..7 highlighted.
+        int emoteRingState = -1; uint64_t nextEmotePoll = 0; unsigned emotePrevButtons = 0, emoteHeldMask = 0;
+        unsigned gameBoundButtons = 0;      // face buttons the game bound itself (ContextActionService)
+        uint64_t nextBindingScan = 0, bindingNoticeUntil = 0;
+        unsigned bindingNoticeShown = 0;     // one notice per action per session
+        std::string bindingNotice;
+        unsigned boundButtons = 0;   // buttons held by a fired action; hidden from the game until released
+        bool shiftLockOn = false;
+        // After the chat keyboard or Players screen closes, the finger that
+        // closed it is still down: ignore touch until it lifts, so it cannot
+        // land on the game's menu button as a new tap.
+        bool frontTouchHoldoff = false;
+        unsigned frontTouchHoldoffFrame = 0;   // this frame's synthetic release still ends active touches
+        uint64_t frontTouchHoldoffUntil = 0;   // after a modal: ignore the closing tap until it is released
+        RBX::Humanoid* shiftLockHumanoid = NULL;
+        uint64_t peopleClosedAt = 0;   // timing: Players screen closed -> first game frame
         uint64_t nextEngineFriendSync=0;std::map<int,int> engineFriendStates;
         bool r2WasDown = false;
+        unsigned lastShooterBumpers = 0;
         float loggedLeftX = 0, loggedLeftY = 0, loggedRightX = 0, loggedRightY = 0;
         uint64_t nextSlowFrameLog = 0;
         double previousRenderMs = 0, previousPrepareMs = 0, previousDelayMs = 0;
@@ -2642,6 +3082,7 @@ int main()
             }
             framePacer.started(pacedStart);
             previousDelayMs=(pacedStart-pacingStart)*.001;
+            gameplayAvatar.tickCatalogue();
             VitaAccount::connector().tick([&](const std::string& bytes){return gameplayAvatar.applyAccountProfile(bytes);});
             if (RBX::vitaRuntimeMemoryFailed())
                 returnToBrowser("runtime allocation failed", NULL, true, true);
@@ -2683,7 +3124,21 @@ int main()
                 if (progress.phase == VitaAdhoc::NetworkJoinState::Failed)
                 {
                     activeFramePhase = "Vita network connection";
-                    throw std::runtime_error(progress.error);
+                    // Player:Kick(message) delivers its text to GuiService
+                    // (SetShutdownMessage) about a second before the server
+                    // disconnects. Keep it so the error page can name the
+                    // reason, e.g. a server restart, instead of a bare
+                    // "closed the game".
+                    std::string failure = progress.error;
+                    try {
+                        RBX::DataModel::LegacyLock lock(dm.get(), RBX::DataModelJob::Read);
+                        if (RBX::GuiService* gui = RBX::ServiceProvider::find<RBX::GuiService>(dm.get())) {
+                            const std::string shutdown = gui->getErrorMessage();
+                            if (!shutdown.empty() && shutdown.size() < 400)
+                                failure += " Server message: " + shutdown;
+                        }
+                    } catch (...) {}
+                    throw std::runtime_error(failure);
                 }
             }
             if (runtimeSettings.performanceLogging && frame % 600 == 0)
@@ -2700,6 +3155,13 @@ int main()
                     stats.padErrors, stats.frontErrors, stats.rearErrors, stats.frontContacts,
                     stats.rearContacts, stats.observedButtons, frontStateResult, int(frontState),
                     rearStateResult, int(rearState));
+            }
+            // v1.2 log collection: a game that prints errors every frame must
+            // not fill the card. Restart the session log past 8 MB (only the
+            // tail is ever uploaded).
+            if (frame % 900 == 450 && runtimeSettings.logCollection && std::ftell(stderr) > 8L * 1024 * 1024) {
+                if (std::freopen("ux0:/data/Bloxicon/system/logs/stderr.log", "w", stderr))
+                    std::fprintf(stderr, "Vita log restarted after 8 MB\n");
             }
             if (returnToLoaderRequested.load(std::memory_order_acquire))
                 // A fresh process releases vitaGL's mapped texture heap and
@@ -2724,6 +3186,7 @@ int main()
             if (runServiceStarted && loadingNow >= nextAuthoredLoadingCheck) {
                 bool visibleLoading = false;
                 {
+                    activeFramePhase = "input: authored loading check lock";
                     RBX::DataModel::LegacyLock lock(dm.get(), RBX::DataModelJob::Write);
                     if (player) if (auto* gui = player->findFirstChildOfType<RBX::PlayerGui>())
                         gui->visitDescendants([&visibleLoading](const boost::shared_ptr<RBX::Instance>& item) {
@@ -2755,6 +3218,7 @@ int main()
             }
             if (nativeTextInput.needsStep())
             {
+                activeFramePhase = "input: native text lock";
                 RBX::DataModel::LegacyLock lock(dm.get(), RBX::DataModelJob::Write);
                 if (nativeTextInput.step())
                 {
@@ -2766,39 +3230,160 @@ int main()
                 }
             }
             nativeTextDone = sceKernelGetSystemTimeWide();
+            activeFramePhase = "input: shortcuts";
             if (frame < 3) stage("frame input sample complete");
             // Select alone is Roblox's native gamepad GUI focus toggle. Do not
             // intercept it: original mouse-authored menus also use that path.
             // Optional host shortcuts must leave stock modal controls alone.
             // Read under the engine lock only when an overlay input is possible;
             // ordinary controller frames reuse the existing render lock below.
-            bool originalMenuOpen=false;
-            if((pad.buttons&SCE_CTRL_SELECT)||std::any_of(frontSamples.begin(),frontSamples.end(),
-                [](const SceTouchData& sample){return sample.reportNum!=0;})){
+            // The menu state comes from the previous frame's render lock (one
+            // frame old). Taking a separate DataModel write lock here on every
+            // touch frame stalled input behind busy script/physics jobs
+            // ("input: menu state lock" stalls in player logs).
+            bool originalMenuOpen=vitaLastMenuOpen;
+            // Bound actions fire on press, only in gameplay (not over the game's
+            // own menu, not with Start held). Their buttons are hidden from the
+            // game while held; with the menu open they pass through unchanged.
+            const bool actionsAllowed=!originalMenuOpen&&!(pad.buttons&SCE_CTRL_START)&&runServiceStarted&&player;
+            // The game wins: a face button the game bound through
+            // ContextActionService stays the game's (scanned once a second).
+            if(runServiceStarted&&player&&sceKernelGetSystemTimeWide()>=nextBindingScan){
+                nextBindingScan=sceKernelGetSystemTimeWide()+1000000;unsigned found=0;
                 RBX::DataModel::LegacyLock lock(dm.get(),RBX::DataModelJob::Write);
-                auto* gui=RBX::ServiceProvider::find<RBX::GuiService>(dm.get());
-                originalMenuOpen=gui&&gui->getMenuOpen();
+                if(auto* cas=RBX::ServiceProvider::find<RBX::ContextActionService>(dm.get()))
+                    if(auto all=cas->getAllBoundActionData())
+                        for(const auto& entry:*all){
+                            if(!entry.second.isType<boost::shared_ptr<const RBX::Reflection::ValueTable> >())continue;
+                            auto info=entry.second.cast<boost::shared_ptr<const RBX::Reflection::ValueTable> >();
+                            if(!info)continue;
+                            auto inputs=info->find("inputTypes");
+                            if(inputs==info->end()||!inputs->second.isType<boost::shared_ptr<const RBX::Reflection::ValueArray> >())continue;
+                            auto list=inputs->second.cast<boost::shared_ptr<const RBX::Reflection::ValueArray> >();
+                            if(!list)continue;
+                            for(const auto& value:*list){
+                                if(!value.isType<RBX::KeyCode>())continue;
+                                switch(value.cast<RBX::KeyCode>()){
+                                case RBX::SDLK_GAMEPAD_BUTTONX:found|=SCE_CTRL_SQUARE;break;
+                                case RBX::SDLK_GAMEPAD_BUTTONY:found|=SCE_CTRL_TRIANGLE;break;
+                                case RBX::SDLK_GAMEPAD_BUTTONB:found|=SCE_CTRL_CIRCLE;break;
+                                case RBX::SDLK_GAMEPAD_DPADUP:found|=SCE_CTRL_UP;break;
+                                case RBX::SDLK_GAMEPAD_DPADDOWN:found|=SCE_CTRL_DOWN;break;
+                                default:break;
+                                }
+                            }
+                        }
+                gameBoundButtons=found;
             }
-            const unsigned communityShortcut=SCE_CTRL_SELECT|SCE_CTRL_TRIANGLE;
-            if((pad.buttons&communityShortcut)!=communityShortcut)communityShortcutArmed=true;
-            if(originalMenuOpen&&(pad.buttons&communityShortcut)==communityShortcut)communityShortcutArmed=false;
-            if(communityShortcutArmed&&(pad.buttons&communityShortcut)==communityShortcut&&!(pad.buttons&SCE_CTRL_START)&&!originalMenuOpen&&runServiceStarted&&player){
-                communityShortcutArmed=false;
-                showInGamePeople(inputSampler,runtimeSettings,dm,player);
-                previous=sceKernelGetSystemTimeWide();pad.buttons=0;pad.lx=pad.ly=pad.rx=pad.ry=128;
+            const auto effective=[&](unsigned choice,unsigned action,const char* what){
+                if(VitaBindings::withSelect(choice)||!(gameBoundButtons&VitaBindings::face(choice)))return choice;
+                if(VitaBindings::held(choice,pad.buttons)&&!(bindingNoticeShown&(1u<<action))){
+                    bindingNoticeShown|=1u<<action;bindingNoticeUntil=sceKernelGetSystemTimeWide()+4000000;
+                    bindingNotice=std::string("This game uses ")+VitaBindings::name(choice)+". "+what+": Settings > Controls";
+                }
+                return unsigned(VitaBindings::Off);
+            };
+            const bool firePlayers=playersTrigger.update(effective(runtimeSettings.bindPlayers,2,"Players screen"),pad.buttons)&&actionsAllowed;
+            const bool fireChat=quickChatTrigger.update(effective(runtimeSettings.bindQuickChat,0,"Quick chat"),pad.buttons)&&actionsAllowed;
+            const bool fireShift=shiftLockTrigger.update(effective(runtimeSettings.bindShiftLock,1,"Shift lock"),pad.buttons)&&actionsAllowed;
+            if(firePlayers)boundButtons|=VitaBindings::mask(runtimeSettings.bindPlayers);
+            if(fireChat)boundButtons|=VitaBindings::mask(runtimeSettings.bindQuickChat);
+            if(fireShift)boundButtons|=VitaBindings::mask(runtimeSettings.bindShiftLock);
+            const bool fireEmotes=emoteTrigger.update(effective(runtimeSettings.bindEmotes,3,"Emotes"),pad.buttons)&&actionsAllowed&&bloxiconVitaCoreUi;
+            if(fireEmotes)boundButtons|=VitaBindings::mask(runtimeSettings.bindEmotes);
+            boundButtons&=pad.buttons;           // released buttons return to the game
+            if(actionsAllowed)pad.buttons&=~boundButtons;
+            if(fireShift){
+                shiftLockOn=!shiftLockOn;
+                if(!shiftLockOn&&shiftLockHumanoid){
+                    RBX::DataModel::LegacyLock lock(dm.get(),RBX::DataModelJob::Write);
+                    if(auto character=player->getCharacter())
+                        if(RBX::Humanoid::modelIsCharacter(character)==shiftLockHumanoid)shiftLockHumanoid->setAutoRotate(true);
+                    shiftLockHumanoid=NULL;
+                }
+            }
+            if(firePlayers){
+                activeFramePhase = "modal: in-game Players screen";showInGamePeople(inputSampler,runtimeSettings,dm,player);activeFramePhase.beginFrame(frame);activeFramePhase = "input after Players screen";
+                previous=sceKernelGetSystemTimeWide();peopleClosedAt=previous;pad.buttons=0;pad.lx=pad.ly=pad.rx=pad.ry=128;
                 inputSampler.cancelRearButtons();rearButtons.count=0;rearButtons.current=0;
-                frontSamples.clear();frontSamples.push_back(SceTouchData());
+                frontSamples.clear();frontSamples.push_back(SceTouchData()); inputSampler.discardFrontTouches(); frontTouchHoldoff=true; frontTouchHoldoffFrame=frame; frontTouchHoldoffUntil=sceKernelGetSystemTimeWide()+300000;
             }
-            const unsigned chatShortcut = SCE_CTRL_SELECT | SCE_CTRL_SQUARE;
-            if ((pad.buttons & chatShortcut) != chatShortcut) chatShortcutArmed = true;
-            if (originalMenuOpen && (pad.buttons & chatShortcut) == chatShortcut) chatShortcutArmed = false;
-            if ((chatShortcutArmed && (pad.buttons & chatShortcut) == chatShortcut) &&
-                !(pad.buttons & SCE_CTRL_START) && !originalMenuOpen && runServiceStarted && player)
+            // Vita 1.2: the Bloxicon bar's player chip asks for the native Players
+            // screen through a CoreGui flag. The chip is touch-only, so poll it
+            // only during the second after a touch (no extra lock otherwise).
+            // The flag is read once per frame under the render lock (vitaPeopleRequestSeen);
+            // the write lock is taken only when the chip actually asked.
+            if(vitaPeopleRequestSeen&&bloxiconVitaCoreUi&&runServiceStarted&&player&&!originalMenuOpen){
+                vitaPeopleRequestSeen=false;
+                bool requested=false;
+                {
+                    activeFramePhase = "input: people chip lock";
+                    RBX::DataModel::LegacyLock lock(dm.get(),RBX::DataModelJob::Write);
+                    if(auto* core=RBX::ServiceProvider::find<RBX::CoreGuiService>(dm.get()))
+                        if(auto* flag=RBX::Instance::fastDynamicCast<RBX::BoolValue>(core->findFirstChildByName("BloxiconPeopleRequest")))
+                            if(flag->getValue()){flag->setValue(false);requested=true;}
+                }
+                if(requested){
+                    activeFramePhase = "modal: in-game Players screen";showInGamePeople(inputSampler,runtimeSettings,dm,player);activeFramePhase.beginFrame(frame);activeFramePhase = "input after Players screen";
+                    previous=sceKernelGetSystemTimeWide();peopleClosedAt=previous;pad.buttons=0;pad.lx=pad.ly=pad.rx=pad.ry=128;
+                    inputSampler.cancelRearButtons();rearButtons.count=0;rearButtons.current=0;
+                    frontSamples.clear();frontSamples.push_back(SceTouchData()); inputSampler.discardFrontTouches(); frontTouchHoldoff=true; frontTouchHoldoffFrame=frame; frontTouchHoldoffUntil=sceKernelGetSystemTimeWide()+300000;
+                }
+            }
+            // 1.3 emote ring. The generated top bar draws it and plays the
+            // original Animate emote ("/e name" chat, like typing it). The engine
+            // only opens/closes it from the bound button and, while it is open,
+            // gives the left stick, D-pad, Cross and Circle to the ring instead of
+            // the game (the camera stick stays with the game). The ring state is
+            // read under the lock only after touch, on the binding, or every
+            // 200 ms while the ring is open.
+            if(bloxiconVitaCoreUi&&runServiceStarted&&player){
+                const auto emoteValue=[&](int set,bool pick)->int{
+                    activeFramePhase = "input: emote ring lock";
+                    RBX::DataModel::LegacyLock lock(dm.get(),RBX::DataModelJob::Write);
+                    auto* core=RBX::ServiceProvider::find<RBX::CoreGuiService>(dm.get());
+                    auto* value=core?RBX::Instance::fastDynamicCast<RBX::IntValue>(core->findFirstChildByName("BloxiconEmoteState")):NULL;
+                    if(!value)return -1;
+                    if(pick)if(auto* flag=RBX::Instance::fastDynamicCast<RBX::BoolValue>(core->findFirstChildByName("BloxiconEmotePick")))flag->setValue(true);
+                    if(set>=-1&&!pick)value->setValue(set);
+                    return pick?-1:value->getValue();
+                };
+                const uint64_t emoteNow=sceKernelGetSystemTimeWide();
+                const bool emoteTouched=std::any_of(frontSamples.begin(),frontSamples.end(),[](const SceTouchData& sample){return sample.reportNum!=0;});
+                if(fireEmotes)emoteRingState=emoteValue(emoteRingState>=0?-1:0,false);
+                else if(emoteTouched||(emoteRingState>=0&&emoteNow>=nextEmotePoll)){nextEmotePoll=emoteNow+200000;emoteRingState=vitaEmoteStateSeen;}
+                if(emoteRingState>=0&&!originalMenuOpen){
+                    const unsigned confirm=runtimeSettings.acceptCircle?SCE_CTRL_CIRCLE:SCE_CTRL_CROSS;
+                    const unsigned cancel=runtimeSettings.acceptCircle?SCE_CTRL_CROSS:SCE_CTRL_CIRCLE;
+                    const unsigned pressedRing=pad.buttons&~emotePrevButtons&~boundButtons;
+                    int slot=emoteRingState;
+                    const int dx=int(pad.lx)-128,dy=int(pad.ly)-128;
+                    if(dx*dx+dy*dy>64*64){
+                        // Six slots like the original radial art: slot 1 at the top, then clockwise.
+                        const float degrees=std::atan2(float(dy),float(dx))*57.29578f+90.f;
+                        slot=int(std::floor(degrees/(360.f/6.f)+.5f))%6;if(slot<0)slot+=6;slot+=1;
+                    }
+                    if(pressedRing&(SCE_CTRL_RIGHT|SCE_CTRL_DOWN))slot=slot%6+1;
+                    if(pressedRing&(SCE_CTRL_LEFT|SCE_CTRL_UP))slot=slot<=1?6:slot-1;
+                    if(pressedRing&confirm){emoteRingState=emoteValue(-2,true);emoteHeldMask|=pad.buttons;}
+                    else if(pressedRing&cancel){emoteRingState=emoteValue(-1,false);emoteHeldMask|=pad.buttons;}
+                    else if(slot!=emoteRingState)emoteRingState=emoteValue(slot,false);
+                    emotePrevButtons=pad.buttons;
+                    pad.buttons=0;pad.lx=pad.ly=128;
+                }else emotePrevButtons=pad.buttons;
+                // A button that closed the ring reaches the game only after it is released.
+                emoteHeldMask&=pad.buttons;pad.buttons&=~emoteHeldMask;
+            }
+            if (fireChat)
             {
-                chatShortcutArmed = false;
+                // Quick chat: the native keyboard straight away; the text goes to
+                // the game's chat like the original chat bar.
+                activeFramePhase = "modal: chat keyboard";
                 const std::string text = VitaBrowser::promptText(u"Chat", "", 120);
+                activeFramePhase.beginFrame(frame);activeFramePhase = "input after chat keyboard";
                 if (text.find_first_not_of(" \t\r\n") != std::string::npos)
                 {
+                    activeFramePhase = "input: chat send lock";
                     RBX::DataModel::LegacyLock lock(dm.get(), RBX::DataModelJob::Write);
                     RBX::ServiceProvider::create<RBX::Network::Players>(dm.get())->chat(text);
                 }
@@ -2806,7 +3391,7 @@ int main()
                 pad.buttons = 0; pad.lx = pad.ly = pad.rx = pad.ry = 128;
                 inputSampler.cancelRearButtons();
                 rearButtons.count = 0; rearButtons.current = 0;
-                frontSamples.clear(); frontSamples.push_back(SceTouchData());
+                frontSamples.clear(); frontSamples.push_back(SceTouchData()); inputSampler.discardFrontTouches(); frontTouchHoldoff=true; frontTouchHoldoffFrame=frame; frontTouchHoldoffUntil=sceKernelGetSystemTimeWide()+300000;
             }
             auto now = sceKernelGetSystemTimeWide();
             const float rawDt = static_cast<float>(now - previous) * .000001f;
@@ -2848,6 +3433,10 @@ int main()
                 if (frame < 3) stage("frame datamodel lock complete");
                 camera = dm->getWorkspace()->getCamera();
                 camera->setViewport(G3D::Vector2int16(960, 544));
+                // Before the first spawn too: the saved outfit is verified and
+                // sent early so the server applies it to the first character.
+                if (player && !player->getCharacter())
+                    gameplayAvatar.step(player);
                 if (auto character = player ? player->getCharacter() : NULL)
                 {
                     gameplayAvatar.step(player);
@@ -2868,6 +3457,30 @@ int main()
                     }
                     if (auto humanoid = RBX::Humanoid::modelIsCharacter(character))
                     {
+                        // v1.2 shift lock: the character faces the camera's
+                        // horizontal direction (only rotation changes).
+                        if (shiftLockOn && humanoid->getHealth() > 0)
+                        {
+                            if (shiftLockHumanoid != humanoid) shiftLockHumanoid = humanoid;
+                            if (humanoid->getAutoRotate()) humanoid->setAutoRotate(false);
+                            if (RBX::PartInstance* root = humanoid->getTorsoSlow())
+                            {
+                                G3D::Vector3 look = camera->getCameraCoordinateFrame().lookVector();
+                                look.y = 0;
+                                if (look.squaredMagnitude() > 1e-4f)
+                                {
+                                    look = look.direction();
+                                    const G3D::CoordinateFrame current = root->getCoordinateFrame();
+                                    G3D::Vector3 facing = current.lookVector(); facing.y = 0;
+                                    if (facing.squaredMagnitude() < 1e-4f || facing.direction().dot(look) < 0.99985f)
+                                    {
+                                        G3D::CoordinateFrame turned(current.translation);
+                                        turned.lookAt(current.translation + look);
+                                        root->setCoordinateFrame(turned);
+                                    }
+                                }
+                            }
+                        }
                         if (followedHumanoid != humanoid)
                         {
                             // Match Player::setupHumanoid for initial ownership,
@@ -2937,9 +3550,19 @@ int main()
                     RBX::SDLK_GAMEPAD_BUTTONY,
                     RBX::SDLK_GAMEPAD_DPADUP, RBX::SDLK_GAMEPAD_DPADDOWN, RBX::SDLK_GAMEPAD_DPADLEFT,
                     RBX::SDLK_GAMEPAD_DPADRIGHT, RBX::SDLK_GAMEPAD_BUTTONSELECT, RBX::SDLK_GAMEPAD_BUTTONSTART};
-                if (buttonsChanged)
+                // Shooter mapping: with no GUI object selected, D-pad left/right
+                // pick hotbar tools (the stock backpack's L1/R1) and the physical
+                // shoulders fire as triggers. Menus keep normal D-pad navigation.
+                unsigned shooterBumpers = 0;
+                if (runtimeSettings.shoulderMode == 4 && !originalMenuOpen) {
+                    auto* shooterGui = RBX::ServiceProvider::find<RBX::GuiService>(dm.get());
+                    if (!shooterGui || !shooterGui->getSelectedGuiObject())
+                        shooterBumpers = (pad.buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT));
+                }
+                if (buttonsChanged || shooterBumpers != lastShooterBumpers)
                     for (unsigned i = 0; i < sizeof(buttons)/sizeof(buttons[0]); ++i)
-                        input(keys[i], G3D::Vector3(0, 0, (pad.buttons & buttons[i]) ? 1.f : 0.f), false);
+                        input(keys[i], G3D::Vector3(0, 0, ((pad.buttons & ~shooterBumpers) & buttons[i]) ? 1.f : 0.f), false);
+                lastShooterBumpers = shooterBumpers;
                 if (runtimeSettings.performanceLogging && buttonsChanged)
                 {
                     auto* gui = RBX::ServiceProvider::create<RBX::GuiService>(dm.get());
@@ -2969,10 +3592,12 @@ int main()
                     // Physical shoulders are the game's bumpers (including
                     // the original core backpack's L1/R1 tool selection).
                     // Rear touch supplies triggers and stick clicks separately.
-                    const unsigned routed=VitaInput::routeShoulders((pad.buttons&SCE_CTRL_LTRIGGER)!=0,(pad.buttons&SCE_CTRL_RTRIGGER)!=0, rear,runtimeSettings.shoulderMode,runtimeSettings.rearTouchMode);
+                    // PS TV: rear bits are the controller's own L2/R2/L3/R3.
+                    const unsigned routed=VitaInput::routeShoulders((pad.buttons&SCE_CTRL_LTRIGGER)!=0,(pad.buttons&SCE_CTRL_RTRIGGER)!=0, rear,runtimeSettings.shoulderMode,
+                        VitaInput::isPsTv()?0u:runtimeSettings.rearTouchMode);
                     const unsigned mask=((routed&VitaInput::TriggerL)?VitaInput::L2:0u)|((routed&VitaInput::TriggerR)?VitaInput::R2:0u)|((routed&VitaInput::ClickL)?VitaInput::L3:0u)|((routed&VitaInput::ClickR)?VitaInput::R3:0u);
-                    input(RBX::SDLK_GAMEPAD_BUTTONL1,G3D::Vector3(0,0,(routed&VitaInput::BumperL)?1.f:0.f),false);
-                    input(RBX::SDLK_GAMEPAD_BUTTONR1,G3D::Vector3(0,0,(routed&VitaInput::BumperR)?1.f:0.f),false);
+                    input(RBX::SDLK_GAMEPAD_BUTTONL1,G3D::Vector3(0,0,((routed&VitaInput::BumperL)||(shooterBumpers&SCE_CTRL_LEFT))?1.f:0.f),false);
+                    input(RBX::SDLK_GAMEPAD_BUTTONR1,G3D::Vector3(0,0,((routed&VitaInput::BumperR)||(shooterBumpers&SCE_CTRL_RIGHT))?1.f:0.f),false);
                     const bool r2Down = (mask & VitaInput::R2) != 0;
                     if (r2Down && !r2WasDown)
                         if (auto pointer = inputService->getCurrentMousePosition())
@@ -2993,8 +3618,18 @@ int main()
                 loggedButtons = pad.buttons;
                 if (leftChanged) { loggedLeftX = leftX; loggedLeftY = leftY; }
                 if (rightChanged) { loggedRightX = rightX; loggedRightY = rightY; }
+                // A modal opened with buttons leaves no touch to release: end the
+                // hold-off once its short guard passed with no finger down.
+                if (frontTouchHoldoff && frame > frontTouchHoldoffFrame &&
+                    sceKernelGetSystemTimeWide() >= frontTouchHoldoffUntil && !inputSampler.frontTouchDown())
+                    frontTouchHoldoff = false;
                 for (const SceTouchData& frontTouch: frontSamples)
                 {
+                if (frontTouchHoldoff && frame > frontTouchHoldoffFrame)
+                {
+                    if (frontTouch.reportNum == 0) frontTouchHoldoff = false;
+                    continue;
+                }
                 if (runtimeSettings.performanceLogging)
                     std::fprintf(stderr, "Front touch frame %u reports %u\n", frame, frontTouch.reportNum);
                 bool seenTouch[256] = {};
@@ -3055,9 +3690,11 @@ int main()
                     ? camera->getCameraFocus().translation : position;
                 visual.setCamera(*camera, pointOfInterest);
                 visual.getFrameRateManager()->SubmitCurrentFrame(rawDt*1000, previousRenderMs, previousPrepareMs, previousDelayMs);
+                activeFramePhase = "Adorn 3D pass";
                 visual.getAdorn()->preSubmitPass();
                 dm->renderPass3dAdorn(visual.getAdorn());
                 if (frame == 0) stage("first frame 3D adorn ready");
+                activeFramePhase = "GUI 2D pass";
                 dm->renderPass2d(visual.getAdorn(), &metrics);
                 if (frame == 0) stage("first frame 2D interface ready");
                 visual.getAdorn()->postSubmitPass();
@@ -3066,6 +3703,19 @@ int main()
                 activeFramePhase = "SceneUpdater updatePrepare";
                 visual.getSceneUpdater()->updatePrepare(frame, *visual.getUpdateFrustum(),
                     runtimeSettings.prebuildSceneClusters && !gameLoadComplete);
+                // 1.2.1 load speed: before the place's scripts start, the
+                // loading screen covers the scene. One updatePrepare adds at
+                // most 512 parts and rebuilds at most 8 clusters / 40 ms, and
+                // it ran once per loading frame. Spend ~100 ms per loading
+                // frame on the first scene instead (the loader still redraws).
+                if (!runServiceStarted && frame > 0 && runtimeSettings.prebuildSceneClusters && !gameLoadComplete)
+                {
+                    const uint64_t prebuildEnd = sceKernelGetSystemTimeWide() + 100000;
+                    while (sceKernelGetSystemTimeWide() < prebuildEnd &&
+                           (visual.getSceneUpdater()->getPendingPartCount() != 0 ||
+                            visual.getSceneUpdater()->getUpdateQueueSize() != 0))
+                        visual.getSceneUpdater()->updatePrepare(frame, *visual.getUpdateFrustum(), true);
+                }
                 updatePrepareDone = sceKernelGetSystemTimeWide();
                 if (runtimeSettings.performanceLogging && (frame < 5 || frame % 600 == 0))
                     std::fprintf(stderr, "Scene queue frame %u remaining %u\n", frame,
@@ -3078,6 +3728,17 @@ int main()
                 compositorUpdateDone = sceKernelGetSystemTimeWide();
                 auto* menuGui=RBX::ServiceProvider::find<RBX::GuiService>(dm.get());
                 originalMenuOpen=menuGui&&menuGui->getMenuOpen();
+                vitaLastMenuOpen=originalMenuOpen;
+                // Bloxicon top bar requests (Players chip, emote ring), read here
+                // instead of under extra per-touch write locks in the input path.
+                vitaPeopleRequestSeen=false;vitaEmoteStateSeen=-1;
+                if(bloxiconVitaCoreUi)
+                    if(auto* core=RBX::ServiceProvider::find<RBX::CoreGuiService>(dm.get())){
+                        if(auto* flag=RBX::Instance::fastDynamicCast<RBX::BoolValue>(core->findFirstChildByName("BloxiconPeopleRequest")))
+                            vitaPeopleRequestSeen=flag->getValue();
+                        if(auto* value=RBX::Instance::fastDynamicCast<RBX::IntValue>(core->findFirstChildByName("BloxiconEmoteState")))
+                            vitaEmoteStateSeen=value->getValue();
+                    }
             }
             const uint64_t prepareDone = sceKernelGetSystemTimeWide();
             activeFramePhase = "Adorn prepareRenderPass";
@@ -3125,29 +3786,9 @@ int main()
                 }
                 activeFramePhase = "Device endFrame";
             VitaBrowser::loaderMusicTick();
-            if(gameLoadComplete&&!originalMenuOpen&&(pad.buttons&SCE_CTRL_SELECT)){
-                VitaBrowser::loaderFrame(false);
-                VitaBrowser::uiRoundRect(12,426,500,58,VitaBrowser::Design::controlRadius,VitaBrowser::Design::surface);
-                VitaBrowser::uiTextEllipsized(24,432,VitaBrowser::playerName(runtimeSettings)+" / PS Vita",VitaBrowser::Design::ink,20,476,true);
-                const auto& account=VitaAccount::connector();
-                VitaBrowser::uiTextEllipsized(24,458,account.connected()?"Website account: "+account.username():"Offline guest",VitaBrowser::Design::muted,16,476);
-                auto* playersService=RBX::ServiceProvider::find<RBX::Network::Players>(dm.get());
-                if(playersService){
-                    auto roster=playersService->getPlayers();
-                    const size_t count=std::min(size_t(8),roster->size());
-                    VitaBrowser::uiRoundRect(660,60,288,64+float(count)*28,VitaBrowser::Design::controlRadius,VitaBrowser::Design::surface);
-                    VitaBrowser::uiText(672,68,"Players / "+std::to_string(roster->size()),VitaBrowser::Design::ink,20,168,true);
-                    VitaBrowser::uiText(844,72,"Client",VitaBrowser::Design::muted,16,92,true);
-                    for(size_t i=0;i<count;++i){auto entry=(*roster)[i];
-                        auto* platform=RBX::Instance::fastDynamicCast<RBX::StringValue>(entry->findFirstChildByName("BloxiconClientPlatform"));
-                        std::string label=entry.get()==player?"PS Vita":platform?platform->getValue():"Unknown client";
-                        if(label!="PS Vita"&&label!="Windows PC")label="Unknown client";
-                        VitaBrowser::uiTextEllipsized(672,104+float(i)*28,entry->getName(),VitaBrowser::Design::ink,18,168,true);
-                        VitaBrowser::uiText(844,106+float(i)*28,label=="PS Vita"?"Vita":label=="Windows PC"?"Windows":"Unknown",VitaBrowser::Design::muted,16,92);
-                    }
-                    VitaBrowser::uiText(672,100+float(count)*28,"Players report their client.",VitaBrowser::Design::muted,16,264);
-                }
-            }
+            // Vita 1.2: holding Select no longer draws the name/players panel over
+            // the game (it covered stock gamepad menus). Players, clients and
+            // friend actions live in the native Players screen instead.
             if(gameLoadComplete && !originalMenuOpen && runtimeSettings.showFps && previousRenderMs>=0){
                 VitaBrowser::loaderFrame(false);
                 const auto badge=VitaBrowser::GameOverlay::fpsBadge(runtimeSettings.fpsPosition);
@@ -3155,8 +3796,33 @@ int main()
                 const std::string fpsText=fpsMeter.ready()?std::to_string(unsigned(fpsMeter.fps()+.5))+" FPS":"-- FPS";
                 VitaBrowser::uiText(badge.x+12,badge.y+5,fpsText,VitaBrowser::Design::ink,18,badge.w-24,true);
             }
+            // v1.2 binding notice: the game owns a bound button (4 s, once).
+            if(gameLoadComplete && !originalMenuOpen && sceKernelGetSystemTimeWide()<bindingNoticeUntil){
+                VitaBrowser::loaderFrame(false);
+                const float w=std::min(936.f,std::ceil(VitaBrowser::loaderFont().measure(bindingNotice,18,120,true))+24);
+                VitaBrowser::uiRoundFill(480-w*.5f,60,w,32,16,0x000000,170);
+                VitaBrowser::uiText(480-w*.5f+12,66,bindingNotice,0xffffff,18,w-24,true);
+            }
+            // Shift lock: the original 2016 lock cursor at the screen centre
+            // (as Roblox shows it) and a chip with the shift lock icon
+            // (bottom left, above the hotbar line).
+            if(gameLoadComplete && !originalMenuOpen && shiftLockOn){
+                VitaBrowser::loaderFrame(false);
+                static VitaBrowser::LoaderTexture lockCursor, lockIcon;
+                lockCursor.draw("content/textures/MouseLockedCursor.png",464,256,32,32);
+                const float w=std::ceil(VitaBrowser::loaderFont().measure("Shift lock",18,120,true))+24+26;
+                VitaBrowser::uiSoftShadow(12,454,w,32,16,90);
+                VitaBrowser::uiRoundFill(12,454,w,32,16,0x000000,160);
+                const bool icon=lockIcon.draw("content/textures/ui/mouseLock_on@2x.png",18,458,24,24);
+                VitaBrowser::uiText(icon?48:24,460,"Shift lock",0xffffff,18,w-(icon?60:24),true);
+            }
                 device->endFrame();
                 const uint64_t endDone = sceKernelGetSystemTimeWide();
+                if (peopleClosedAt)
+                {
+                    std::fprintf(stderr, "Vita players close: first game frame after %.1f ms\n", (endDone - peopleClosedAt) * .001);
+                    peopleClosedAt = 0;
+                }
                 fpsMeter.completed(endDone);
                 previousPrepareMs = (adornPrepared - lockAcquired) * .001;
                 previousRenderMs = (endDone - adornPrepared) * .001;
@@ -3293,6 +3959,7 @@ int main()
                             {
                                 RBX::ServiceProvider::create<RBX::ScriptContext>(dm.get())->setTimeout(60);
                                 auditLoadedPlace(dm.get(), "before-run");
+                                prewarmPlaceMaterials(dm.get(), visual, "local");
                                 runService->run();
                                 serverStartupBegan = true;
                             }
@@ -3308,7 +3975,16 @@ int main()
                             }
                             else
                             {
-                                serverScriptsReady = scriptContext->startScriptsBeforeLocalJoin();
+                                // 1.2.1 load speed: each call starts scripts for
+                                // only 4 ms, and this ran once per loading frame.
+                                // Places with hundreds of scripts (one per kill
+                                // brick) took 2+ minutes here (player logs).
+                                // The loading screen is up: use ~120 ms per frame.
+                                {
+                                    const uint64_t scriptBurstEnd = sceKernelGetSystemTimeWide() + 120000;
+                                    do serverScriptsReady = scriptContext->startScriptsBeforeLocalJoin();
+                                    while (!serverScriptsReady && sceKernelGetSystemTimeWide() < scriptBurstEnd);
+                                }
                                 if (serverScriptsReady)
                                 {
                                 stage("server scripts started before local join");
@@ -3377,6 +4053,7 @@ int main()
                                 {
                                     gameLoadComplete = true;
                                     stage("network initial replication complete");
+                                    prewarmPlaceMaterials(dm.get(), visual, "joined");
                                 }
                             }
 	                        else if (dm->getIsGameLoaded())
@@ -3422,7 +4099,11 @@ int main()
                         // The requests continue in the background. Keep the
                         // existing absolute timeout for animated worlds whose
                         // scene queues never settle.
-                        const unsigned readySceneGraceSeconds = 5;
+                        // 1.2.1: 5 -> 2 s. Player logs show this grace as the
+                        // usual wait (median 6.6 s from RunService to play):
+                        // requests that never finish (network-blocked Roblox
+                        // URLs) kept the loading screen up for the full grace.
+                        const unsigned readySceneGraceSeconds = 2;
                         const bool usableSceneGraceExpired = sceneReady && simulationStartTime &&
                             sceKernelGetSystemTimeWide() - simulationStartTime >=
                                 static_cast<uint64_t>(readySceneGraceSeconds) * 1000 * 1000;
@@ -3532,6 +4213,7 @@ int main()
                             frameWorkMicros, frameWorkMicros + frameWorkCount, uint64_t(33333))));
                     frameWorkCount = 0;
                 }
+                activeFramePhase.reportPhases(stderr, perfFrames);
                 std::fflush(stderr);
                 perfFrames = slowFrames = 0;
                 perfSeconds = 0;

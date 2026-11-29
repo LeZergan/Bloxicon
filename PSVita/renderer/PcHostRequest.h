@@ -12,9 +12,66 @@
 #include "network/VitaOnlineTiming.h"
 #include <psp2/kernel/threadmgr.h>
 #include <memory>
+#include <cctype>
+#include <string>
+#include <fstream>
+#include <vector>
+#include <openssl/sha.h>
+#include "util/VitaSha256.h"
 #include "PcHostUpload.h"
 
 namespace VitaAdhoc {
+// Custom places (no Bloxicon archive source) may only be sent to the player's
+// own PC on a private network. Internet servers host archive originals only.
+inline bool pcHostOnPrivateNetwork(SceNetInAddr address) {
+    const uint32_t a = sceNetNtohl(address.s_addr);
+    return (a >> 24) == 10 || (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8 || (a >> 16) == 0xa9fe;
+}
+inline const char* kCustomPlaceOnlineError =
+    "Custom places can't be played on online servers. Host them on your own PC.";
+
+// Archive membership is decided by content, not by whether an install link
+// was saved: kit-bundled originals have none. Name the archive object by the
+// file's SHA-256; the server only starts it if its archive holds those bytes.
+inline bool archiveSourceFor(const std::string& path, std::string& url) {
+    std::ifstream file(path.c_str(), std::ios::binary);
+    if (!file) return false;
+    RBX::VitaSha256 context;
+    std::vector<char> buffer(256 * 1024);
+    bool good = true;
+    while (file) {
+        file.read(buffer.data(), std::streamsize(buffer.size()));
+        if (file.gcount() > 0) good = context.update(buffer.data(), size_t(file.gcount())) && good;
+    }
+    if (file.bad() || !good) return false;
+    unsigned char digest[RBX::VitaSha256::DigestBytes];
+    if (!context.finish(digest)) return false;
+    static const char hex[] = "0123456789abcdef";
+    url = "https://bloxicon.example.invalid/place-pool/objects/";
+    for (unsigned char byte : digest) { url += hex[byte >> 4]; url += hex[byte & 15]; }
+    return true;
+}
+
+// The hoster's refusal reasons are fixed strings it chooses. Translate the
+// known ones; anything else (installer exceptions may hold paths) stays generic.
+inline std::string describePcRefusal(PcHostState state, const std::string& raw) {
+    std::string text(raw.substr(0, 200));
+    for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const auto has = [&](const char* value) { return text.find(value) != std::string::npos; };
+    if (has("custom places")) return kCustomPlaceOnlineError;
+    if (state == PcBusy) {
+        if (has("full")) return "This server is full. Choose another server or try again in a few minutes.";
+        if (has("server limit")) return "All game servers are in use right now. Try again in a few minutes.";
+        if (has("cache")) return "The server has no room for new games right now. Join a game that is already running.";
+        return "This server is busy. Choose another server or try again later.";
+    }
+    if (has("archive") || has("source is required"))
+        return "This game isn't in the Bloxicon archive, so online servers can't host it.";
+    if (has("no free gameplay port")) return "The server has no free game slot right now. Try again shortly.";
+    if (has("no pending request")) return "The server restarted while preparing your game. Try again.";
+    return "The server couldn't start this game. Try again later or choose another game.";
+}
+
 // Nonblocking request polling; an optional uploader reads bounded original chunks.
 class PcHostRequest {
 public:
@@ -25,14 +82,19 @@ public:
     bool begin(const DiscoveredHost& host, uint64_t hash, const std::string& name,
                const std::string& source, std::string& error, const std::string& originalPath = {}) {
         close();error.clear();
+        std::string resolvedSource = source;
+        if (resolvedSource.empty() && !pcHostOnPrivateNetwork(host.address) &&
+            (originalPath.empty() || !archiveSourceFor(originalPath, resolvedSource))) {
+            error = "Could not read this game file to check it against the Bloxicon archive."; return false;
+        }
         nonce = sceKernelGetSystemTimeWide() ^ hash;
         if (!nonce) nonce = 1;
-        placeHash = hash; filename = name; url = source;
+        placeHash = hash; filename = name; url = resolvedSource;
         localOriginal=originalPath;
         expectedPort = host.advertisement.serverPort;
         portNegotiated = false;
         sendFailureSince = 0;
-        packet = encodePcRequest(nonce, hash, name, source);
+        packet = encodePcRequest(nonce, hash, name, url);
         if (packet.empty()) { error = "Place source is too long for the PC request."; return false; }
         socket = sceNetSocket("PC host request", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
         if (socket < 0) { error = "Could not create the PC host request."; return false; }
@@ -93,12 +155,12 @@ public:
         if (response.state == PcFailed || response.state == PcBusy) {
             // Remote errors can contain filesystem paths, addresses or tokens.
             // Keep details on the host; show bounded state-specific guidance.
-            error = response.state == PcBusy ? "This host is full. Choose another server or try again later." :
-                "The server could not prepare this game. Check its management panel.";
+            error = describePcRefusal(response.state, response.message);
             return false;
         }
         if(response.state==PcStarting || response.state==PcReady)upload.reset();
         if(response.state==PcInstalling && response.message=="SEND ORIGINAL" && !upload) {
+            if(!pcHostOnPrivateNetwork(destination.sin_addr)) {error=kCustomPlaceOnlineError;return false;}
             if(localOriginal.empty()) {error="This server needs the original game file. Update the Vita client.";return false;}
             upload.reset(new PcHostUpload);
             if(!upload->begin(destination,localOriginal,nonce,placeHash,error))return false;

@@ -4,6 +4,22 @@
 // owner's permission for this base, do not modify, port, rebrand or redistribute this file.
 // Do not remove or change this header (LICENSE, section 11).
 // SPDX-License-Identifier: LicenseRef-Bloxicon-Source-Available-1.4
+// "3 d ago" style age of a community upload; empty when unknown or the
+// Vita clock is unset (a clock behind the upload time never shows "ago").
+inline std::string uploadAgeText(unsigned long long uploadedAt){
+    if(!uploadedAt)return {};
+    const auto now=std::time(nullptr);if(now<=0||static_cast<unsigned long long>(now)<uploadedAt)return {};
+    const unsigned long long age=static_cast<unsigned long long>(now)-uploadedAt;
+    if(age<3600)return "New";
+    if(age<86400)return std::to_string(age/3600)+" h ago";
+    if(age<86400ull*60)return std::to_string(age/86400)+" d ago";
+    return {};
+}
+// Discover card badge: "On Vita" is a status; Install / Update are actions
+// (tap the button or press Square).
+inline const char* discoverBadge(CatalogInstallState state){
+    return state==CatalogUpdateAvailable?"Update":state==CatalogInstalledCurrent||state==CatalogInstalledUnknown?"On Vita":"Install";
+}
 // Cached-artwork adapter for the same cards used by My games. No HTTP in draw.
 class DiscoverArtwork
 {
@@ -57,8 +73,22 @@ public:
                 entry.year = item.year; entry.placeId = item.placeId; entry.thumbnailUrl = item.thumbnailUrl;
                 entry.imagePath = thumbnailCachePath(item);
                 entry.occupied = true; entry.attempted = entry.available = entry.decoding = false;
-                const std::string category = catalogCategoryLabel(item);
-                entry.text = gameCardText(item.name,item.vitaTested?(item.vitaStatus=="verified"?"Gameplay verified":item.vitaStatus=="partial"?"Partial gameplay":"Loading tested"):item.uploadedBy.empty()?item.year:"By "+item.uploadedBy);
+                // One card line, most useful first: status/author, age,
+                // rating, size. Whole parts are dropped from the end until the
+                // line fits beside the badge, instead of cutting text mid-way.
+                std::vector<std::string> parts;
+                parts.push_back(item.vitaOriginal?(item.uploadedBy.empty()?std::string("Vita original"):"Original by "+item.uploadedBy):
+                    item.vitaTested?(item.vitaStatus=="verified"?"Verified":item.vitaStatus=="partial"?"Partial":item.vitaStatus=="broken"?"Not working":"Loads"):
+                    item.uploadedBy.empty()?item.year:"By "+item.uploadedBy);
+                for(const std::string& extra:{uploadAgeText(item.uploadedAt),placeRatingText(item.ratingKnown,item.ratingTenths,item.ratingCount),placeSizeText(item.size)})
+                    if(!extra.empty())parts.push_back(extra);
+                const float budget=Design::cardTextWidth-std::max(gameCardBadgeWidth("Install"),gameCardBadgeWidth("On Vita"))-10;
+                std::string detail;
+                for(size_t used=parts.size();used>0;--used){
+                    detail.clear();for(size_t n=0;n<used;++n)if(!parts[n].empty())detail+=(detail.empty()?"":" / ")+parts[n];
+                    if(used==1||loaderFont().measure(loaderDisplayText(detail),18)<=budget)break;
+                }
+                entry.text = gameCardText(item.name,detail);
             }
         }
         for(auto& entry:entries)if(entry.occupied&&entry.decoding) {
@@ -95,10 +125,10 @@ public:
     {
         Entry& entry = entries[slot];
         const bool installed = state == CatalogInstalledCurrent || state == CatalogInstalledUnknown;
-        const char* badge = state == CatalogUpdateAvailable ? "Update" :
-            installed ? "On Vita" : favorite ? "Favorite" : "Install";
-        const unsigned color = state == CatalogUpdateAvailable ? 0x925200 :
-            installed ? 0x087a48 : favorite ? Design::focus : Design::muted;
-        drawGameCard(slot, entry.text, entry.image, entry.imagePath, entry.available, focused, badge, color);
+        drawGameCard(slot, entry.text, entry.image, entry.imagePath, entry.available, focused,
+            discoverBadge(state), installed ? 0x087a48 : Design::muted,
+            installed ? CardBadge::Status : CardBadge::Action,
+            entry.decoding || !entry.attempted || entry.request.busy());
+        (void)favorite;
     }
 };
